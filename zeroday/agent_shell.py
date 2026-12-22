@@ -32,7 +32,9 @@ from .attack import OWASP_TOP10, get_module, module_names
 from .dorking import dork as run_dorks
 from .llm import LLM
 from .recon_tools import collect_urls, port_scan, subdomain_enum
+from .scope import Scope
 from .skills import Skill, draft_skill_from_finding
+from .soul import load_soul, soul_paths
 
 # How many model round-trips the ReAct loop may take before it must stop.
 DEFAULT_MAX_ITERATIONS = 30
@@ -221,6 +223,34 @@ def build_tool_schemas() -> list[dict]:
             ["name", "description", "body"],
         ),
         _schema(
+            "run_tool",
+            "Run an external security tool adapter when the binary is "
+            "installed: dalfox (XSS), sqlmap (SQLi), katana (crawler), nuclei "
+            "(template scanner), ffuf (directory fuzzing), nmap (service "
+            "scan). Results come back as observations + suspected findings to "
+            "verify with our own modules — tool output is a lead, not proof.",
+            {
+                "name": {"type": "string",
+                         "description": "Adapter: dalfox|sqlmap|katana|nuclei|ffuf|nmap."},
+                "timeout": {"type": "integer",
+                            "description": "Seconds before the tool is killed (default 180)."},
+            },
+            ["name"],
+        ),
+        _schema(
+            "audit_source",
+            "White-box: audit a source-code tree for vulnerabilities and "
+            "secrets (SAST) — injection sinks, dangerous functions, hardcoded "
+            "credentials — and turn the findings into black-box test "
+            "hypotheses. Use when you have the target's source.",
+            {
+                "path": {"type": "string",
+                         "description": "Path to the source tree (default: current directory)."},
+                "semgrep": {"type": "boolean",
+                            "description": "Also run semgrep when installed (default false)."},
+            },
+        ),
+        _schema(
             "recall",
             "Recall prior engagements from the durable knowledge store: past "
             "findings, assets, and techniques for this target (or any target). "
@@ -279,6 +309,14 @@ def build_tool_schemas() -> list[dict]:
             {},
         ),
         _schema(
+            "exploit",
+            "Run exploit chaining on the confirmed findings: bounded, "
+            "non-destructive impact proofs (extract a version string, execute "
+            "a marker command, read a known file, reach cloud metadata) that "
+            "turn a detection into demonstrated impact. Use after attack/pivot.",
+            {},
+        ),
+        _schema(
             "run_command",
             "Run an arbitrary shell command for external tooling (nmap, nuclei, "
             "ffuf, curl, whatweb, python, ...). Output is captured and returned. "
@@ -329,6 +367,23 @@ class ToolExecutor:
         self._recon_done = False
         self._enum_done = False
         self.command_history: list[dict] = []
+        # The scope gate enforces the engagement scope on the ACTUAL egress —
+        # every command and request the agent runs — not just on planner
+        # records. (This is the property ARTEX lacked when honeypots popped it.)
+        self._scope_obj: Scope | None = None
+
+    @property
+    def _scope(self) -> Scope:
+        if self._scope_obj is None:
+            self._scope_obj = Scope.from_target(self.agent.target)
+        return self._scope_obj
+
+    def _blocked(self, kind: str, detail: str) -> dict:
+        """Record + return a scope-gate block (visible in the report)."""
+        block = {"kind": kind, "detail": detail}
+        self.agent.info.setdefault("scope_blocks", []).append(block)
+        return {"blocked": True,
+                "error": f"scope gate: {detail} — out of the authorized scope"}
 
     # ------------------------------------------------------------- dispatch
 
@@ -419,6 +474,17 @@ class ToolExecutor:
         method = (args.get("method") or "GET").upper()
         headers = dict(args.get("headers") or {})
         body = args.get("body")
+        # Scope gate: the target URL must be in scope, and a Host-header
+        # override must not retarget the request somewhere else.
+        ok, reason = self._scope.check_url(url)
+        if not ok:
+            return self._blocked("request", f"{url} — {reason}")
+        host_override = headers.get("Host") or headers.get("host")
+        if host_override:
+            ok, reason = self._scope.check_url("http://" + host_override)
+            if not ok:
+                return self._blocked("request",
+                                     f"Host override {host_override!r} — {reason}")
         try:
             r = _requests.request(method, url, headers=headers, data=body,
                                   timeout=self.agent.client.timeout,
@@ -519,6 +585,79 @@ class ToolExecutor:
             for r in rows
         ]}
 
+    def _tool_run_tool(self, args: dict) -> dict:
+        from .tool_adapters import ADAPTERS, run_adapter
+        name = str(args.get("name") or "").strip().lower()
+        ad = ADAPTERS.get(name)
+        if ad is None:
+            return {"error": f"unknown adapter {name!r}", "available": list(ADAPTERS)}
+        if not ad.available():
+            return {"error": f"{name} is not installed on this host",
+                    "available_on_host": [n for n, a in ADAPTERS.items() if a.available()]}
+        timeout = int(args.get("timeout") or 180)
+        workdir = os.path.join(
+            self.agent.out_dir if os.path.isdir(self.agent.out_dir) else ".",
+            ".tool-output")
+        os.makedirs(workdir, exist_ok=True)
+        results = run_adapter(ad, self.agent.target, workdir, timeout=timeout)
+        # Fold tool output into engagement state. Tool output is a LEAD, not
+        # proof: findings land as suspected, tagged with the tool and marked
+        # for verification by our own modules.
+        from .findings import Evidence, Finding
+        new_findings = 0
+        for r in results:
+            if r.get("type") in ("url", "endpoint"):
+                eps = self.agent.info.setdefault("endpoints", [])
+                url = r.get("url") or ""
+                if url and url not in eps:
+                    eps.append(url)
+                continue
+            if r.get("title"):
+                self.agent.findings.append(Finding(
+                    title=f"[{name}] {r['title']}",
+                    severity=r.get("severity", "medium"),
+                    category=r.get("attack", "tool-observation"),
+                    endpoint=r.get("endpoint") or self.agent.target,
+                    description=f"External tool {name} reported this; verify with our own modules.",
+                    remediation="Confirm the tool finding, then remediate per class.",
+                    evidence=Evidence(
+                        method="TOOL", url=r.get("endpoint") or self.agent.target,
+                        response_body=str(r.get("evidence", ""))[:400],
+                    ),
+                    confidence="suspected",
+                    tags=["external-tool", name, "needs-verification"],
+                ))
+                new_findings += 1
+        self.agent.info.setdefault("tool_results", {})[name] = len(results)
+        return {"adapter": name, "observations": len(results),
+                "suspected_findings_added": new_findings,
+                "sample": results[:10]}
+
+    def _tool_audit_source(self, args: dict) -> dict:
+        from .sast import audit_source, run_semgrep, summarize, to_hypotheses
+        path = str(args.get("path") or ".").strip() or "."
+        if not os.path.isdir(path):
+            return {"error": f"no such directory: {path}"}
+        findings = audit_source(path)
+        semgrep_used = bool(args.get("semgrep"))
+        if semgrep_used:
+            findings += run_semgrep(path)
+        hypotheses = to_hypotheses(findings)
+        self.agent.info["sast"] = {
+            "path": os.path.abspath(path),
+            "findings": len(findings),
+            "summary": summarize(findings),
+            "hypotheses": hypotheses,
+            "semgrep": semgrep_used,
+        }
+        return {
+            "path": path,
+            "total_findings": len(findings),
+            "summary": summarize(findings),
+            "black_box_hypotheses": hypotheses,
+            "top": sorted(findings, key=lambda f: f.get("severity", ""))[:10],
+        }
+
     def _tool_enumerate(self, args: dict) -> dict:
         depth = int(args.get("depth") or self.agent.max_depth)
         if self._enum_done:
@@ -596,11 +735,29 @@ class ToolExecutor:
         return {"new_findings": len(self.agent.findings) - before,
                 "findings_so_far": len(self.agent.findings)}
 
+    def _tool_exploit(self, args: dict) -> dict:
+        impacts = self.agent.chain_phase()
+        return {
+            "impact_proofs": [
+                {"title": f.title, "endpoint": f.endpoint,
+                 "evidence": f.evidence.body_snippet(200)}
+                for f in impacts
+            ],
+            "count": len(impacts),
+            "findings_so_far": len(self.agent.findings),
+        }
+
     def _tool_run_command(self, args: dict) -> dict:
         command = str(args.get("command") or "").strip()
         if not command:
             return {"error": "empty command"}
         timeout = int(args.get("timeout") or self.command_timeout)
+        # Scope gate on the actual command: any URL/host/IP it touches must be
+        # in scope. This fires BEFORE the process exists.
+        ok, offenders = self._scope.check_command(command)
+        if not ok:
+            return self._blocked("command",
+                                 f"{command!r} touches {', '.join(offenders)}")
         # Record the command for attribution/audit.
         self.command_history.append({"command": command, "timeout": timeout})
         self.agent.info.setdefault("commands", []).append(command)
@@ -680,6 +837,12 @@ class AgentLoop:
         schemas = build_tool_schemas()
         tool_names = ", ".join(s["function"]["name"] for s in schemas)
         system = SYSTEM_PROMPT.format(tool_names=tool_names)
+        # The soul is the agent's persistent identity — injected first so the
+        # model reasons *as* the operator (kill chain, evidence discipline,
+        # never fabricate), not as a blank harness re-told what it is.
+        soul = load_soul()
+        if soul:
+            system = f"# Who you are\n\n{soul}\n\n---\n\n{system}"
         # Auto-load the skills most relevant to this goal + target so the agent
         # actually consults its accumulated experience (not just stores it).
         relevant = self.agent.skills.search(f"{goal} {self.agent.target}", top_n=3)
@@ -791,6 +954,7 @@ class AgentLoop:
                 self.executor._tool_enumerate({})
             self.executor._tool_attack({})   # runs the reasoned plan
             self.executor._tool_pivot({})
+            self.executor._tool_exploit({})  # impact proofs on what held up
         except Exception:
             # The engagement must not die because a fallback phase errored.
             pass
@@ -819,6 +983,7 @@ zeroday pentest agent — interactive session.
 
   /goal <text>      set an objective and let the agent pursue it (ReAct loop)
   /run              run the deterministic full pipeline now (autopilot)
+  /soul             show the agent's identity (soul files + combined text)
   /tools            list the agent's tools
   /modules          list the attack modules (name — description)
   /recon            run recon + WAF + toolchain
@@ -828,6 +993,9 @@ zeroday pentest agent — interactive session.
   /dork [engine]    Google + GitHub dorking (engine: github|google|both)
   /enumerate        crawl + input-surface + self-register/login
   /attack <a> [b]   run specific attack module(s) now (names from /modules)
+  /exploit          chain confirmed findings into bounded impact proofs
+  /audit <path>     white-box audit of a source tree (SAST -> hypotheses)
+  /tool <name>      run an external tool adapter (dalfox/sqlmap/katana/...)
   /findings         show findings so far (severity, title, endpoint)
   /skills           list the skill library (bundled + learned)
   /skill <name>     load a skill's procedure into view
@@ -855,7 +1023,7 @@ class AgentShell:
             self._run_goal(initial_goal)
         while True:
             try:
-                line = input("robo> ").strip()
+                line = input("zeroday> ").strip()
             except (EOFError, KeyboardInterrupt):
                 print()
                 return 0
@@ -869,6 +1037,11 @@ class AgentShell:
                     return 0
                 if cmd == "/help":
                     print(HELP)
+                elif cmd == "/soul":
+                    print("soul files (lowest to highest priority):")
+                    for p in soul_paths():
+                        print(f"  {p}")
+                    print("\n" + load_soul())
                 elif cmd == "/tools":
                     for s in build_tool_schemas():
                         print(f"  {s['function']['name']:<14} {s['function']['description']}")
@@ -921,6 +1094,14 @@ class AgentShell:
                         print("usage: /attack <module> [<module> ...]  (names from /modules)")
                     else:
                         print(json.dumps(self.executor._tool_attack({"modules": names}), indent=2, default=str))
+                elif cmd == "/exploit":
+                    print(json.dumps(self.executor._tool_exploit({}), indent=2, default=str))
+                elif cmd == "/audit":
+                    print(json.dumps(self.executor._tool_audit_source(
+                        {"path": rest} if rest else {}), indent=2, default=str))
+                elif cmd == "/tool":
+                    print(json.dumps(self.executor._tool_run_tool(
+                        {"name": rest} if rest else {}), indent=2, default=str))
                 elif cmd == "/goal":
                     if not rest:
                         print("usage: /goal <objective>")

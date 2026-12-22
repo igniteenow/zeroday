@@ -48,6 +48,30 @@ def _toolchain_lines(info: dict) -> list[str]:
     return lines
 
 
+def _coverage_lines(coverage: dict) -> list[str]:
+    """Render the coverage ledger: what ran, what was skipped, and why.
+
+    This is the report's proof that no attack class was silently skipped —
+    every registered module appears either in the run table or in the
+    not-run list with an explicit reason.
+    """
+    lines = [
+        "\n## Coverage ledger\n",
+        f"{coverage.get('modules_run', 0)} of {coverage.get('modules_registered', 0)} "
+        f"attack modules executed; {coverage.get('endpoints_enumerated', 0)} endpoints, "
+        f"{coverage.get('surface_inputs', 0)} input surfaces enumerated.\n",
+        "| Module | Runs | Findings |\n|---|---|---|",
+    ]
+    for name, rec in (coverage.get("run") or {}).items():
+        lines.append(f"| {name} | {rec.get('runs', 0)} | {rec.get('findings', 0)} |")
+    not_run = coverage.get("not_run") or []
+    if not_run:
+        lines.append("\n**Not executed:**")
+        for rec in not_run:
+            lines.append(f"- `{rec.get('module')}` — {rec.get('reason')}")
+    return lines
+
+
 def _reasoning_lines(info: dict) -> list[str]:
     r = info.get("reasoning") or {}
     lines: list[str] = []
@@ -113,6 +137,8 @@ def to_markdown(findings: list[Finding], info: dict, target: str) -> str:
         lines.append("\n## WAF / CDN detected\n\n- " + "\n- ".join(sorted(set(info["waf"]))))
     lines.append("\n## Toolchain\n\n" + "\n".join(_toolchain_lines(info)))
     lines.extend(_reasoning_lines(info))
+    if info.get("coverage"):
+        lines.extend(_coverage_lines(info["coverage"]))
     if info.get("tls"):
         lines.append("\n## TLS certificate\n\n- Subject: " + str(info["tls"].get("subject", "")))
         lines.append("- Issuer: " + str(info["tls"].get("issuer", "")))

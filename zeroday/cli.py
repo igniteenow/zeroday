@@ -69,6 +69,12 @@ def build_parser() -> argparse.ArgumentParser:
     ai.add_argument("--ai-system-prompt", help="Known system prompt to detect leakage (optional).")
 
     p.add_argument("--no-toolchain", action="store_true", help="Skip external tools (nmap/nuclei/ffuf/whatweb).")
+    p.add_argument("--source", metavar="DIR",
+                   help="Also audit this source tree (SAST): secrets, injection sinks, "
+                        "dangerous functions — findings become black-box test hypotheses.")
+    p.add_argument("--audit-only", action="store_true",
+                   help="Run ONLY the source audit (no web target needed). "
+                        "`zeroday audit <path>` is an alias.")
 
     p.add_argument("-i", "--interactive", action="store_true",
                    help="Start the interactive agent shell (REPL + ReAct loop) instead of the one-shot scan.")
@@ -160,6 +166,39 @@ def _run_ai(args) -> int:
     return 0
 
 
+def _run_audit(args) -> int:
+    """White-box mode: audit a source tree (SAST) and report."""
+    from .sast import audit_source, run_semgrep, summarize
+    path = args.source
+    if not os.path.isdir(path):
+        build_parser().error(f"--source: no such directory: {path}")
+    print(f"[*] SAST: auditing source tree {path}")
+    findings = audit_source(path)
+    sg = run_semgrep(path)
+    if sg:
+        findings += sg
+        print(f"[*] semgrep added {len(sg)} finding(s)")
+    summary = summarize(findings)
+    print(f"\n=== SAST results: {len(findings)} finding(s) ===")
+    for sev in ("critical", "high", "medium", "low", "info"):
+        if summary.get(sev):
+            print(f"  {SEV_EMOJI[sev]} {sev}: {summary[sev]}")
+    for f in findings[:25]:
+        print(f"\n[{f['severity'].upper()}] {f['title']}")
+        print(f"  {f['file']}:{f['line']}  ({f.get('cwe', '')})")
+        print(f"  {f['evidence']}")
+    if len(findings) > 25:
+        print(f"\n  ... and {len(findings) - 25} more (see JSON report)")
+    os.makedirs(args.out, exist_ok=True)
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
+    out = os.path.join(args.out, f"sast-{stamp}.json")
+    with open(out, "w", encoding="utf-8") as fh:
+        json.dump({"source": os.path.abspath(path), "summary": summary,
+                   "findings": findings}, fh, indent=2)
+    print(f"\n=== Report ===\n  json: {out}")
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     if argv is None:
         argv = sys.argv[1:]
@@ -168,6 +207,9 @@ def main(argv: list[str] | None = None) -> int:
     # `zeroday shell <target>` is an alias for `--interactive <target>`.
     if argv and argv[0] == "shell":
         argv = ["--interactive"] + argv[1:]
+    # `zeroday audit <path>` is an alias for `--audit-only --source <path>`.
+    if argv and argv[0] == "audit":
+        argv = ["--audit-only", "--source"] + argv[1:]
 
     args = build_parser().parse_args(argv)
 
@@ -180,6 +222,11 @@ def main(argv: list[str] | None = None) -> int:
         for s in skills.list():
             print(f"  {s.name:<32} [{s.created_by}] {s.description}")
         return 0
+
+    if args.audit_only:
+        if not args.source:
+            build_parser().error("--audit-only requires a source path (or `zeroday audit <path>`)")
+        return _run_audit(args)
 
     if not args.target:
         build_parser().error("a target URL is required (or use --list-skills)")
@@ -231,6 +278,27 @@ def main(argv: list[str] | None = None) -> int:
 
     mode = "LLM-augmented" if llm.enabled else "deterministic (no LLM)"
     print(f"[*] Mode: {mode}   Rate: {args.rate}s   Depth: {args.depth}")
+
+    # White-box fusion: audit the source tree first; the findings become
+    # black-box hypotheses (endpoints/params to hit) and join the report.
+    if args.source:
+        from .sast import audit_source, summarize, to_hypotheses
+        if not os.path.isdir(args.source):
+            build_parser().error(f"--source: no such directory: {args.source}")
+        print(f"[*] SAST: auditing {args.source} before the live scan")
+        sast_findings = audit_source(args.source)
+        hyps = to_hypotheses(sast_findings)
+        agent.info["sast"] = {
+            "path": os.path.abspath(args.source),
+            "findings": len(sast_findings),
+            "summary": summarize(sast_findings),
+            "hypotheses": hyps,
+        }
+        # Endpoint guesses from the source are queued for enumeration to merge.
+        agent._sast_hypotheses = hyps
+        print(f"[*] SAST: {len(sast_findings)} source finding(s), "
+              f"{len(hyps)} black-box hypothes(es) queued")
+
     result = agent.run()
     _print_web_results(result)
     return 0

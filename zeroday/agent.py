@@ -121,6 +121,11 @@ class PentestAgent:
         self.browser: Browser | None = Browser(target) if enable_browser else None
         self.session: Session | None = None
         self.findings: list[Finding] = []
+        # Coverage ledger: per-module execution record so the report can prove
+        # what ran, what produced findings, and what was skipped (and why).
+        self._module_ledger: dict[str, dict] = {}
+        # White-box hypotheses queued by --source (merged in enumerate_phase).
+        self._sast_hypotheses: list[dict] = []
         # Self-improvement: a durable skill library + a cross-run knowledge store.
         self.skills = SkillLibrary(
             skills_dirs=[skills_dir] if skills_dir else None,
@@ -162,6 +167,10 @@ class PentestAgent:
             if len(self.findings) == before:
                 print(f"    [pivot] wave {wave}: no new findings — converged")
                 break
+
+        # Exploit chaining: take confirmed findings one authorized step further
+        # (bounded impact proofs) so the report demonstrates, not asserts.
+        self.chain_phase()
 
         return self.finalize()
 
@@ -230,6 +239,19 @@ class PentestAgent:
         self.info["endpoints"] = endpoints
         self.info["surface"] = surface
 
+        # White-box fusion: SAST hypotheses queued by --source are merged into
+        # the enumerated surface AFTER the crawl (the crawl overwrites these
+        # keys, so this must happen here, not at CLI time).
+        for h in getattr(self, "_sast_hypotheses", []) or []:
+            ep = h.get("endpoint_guess")
+            if ep and ep not in endpoints:
+                endpoints.append(ep)
+                surface.append({"method": "GET", "path": ep,
+                                "params": [h["param_guess"]] if h.get("param_guess") else []})
+        if getattr(self, "_sast_hypotheses", None):
+            self.info["endpoints"] = endpoints
+            self.info["surface"] = surface
+
         # Authenticate best-effort (self-register + login) so auth-gated modules
         # (JWT forging, authenticated IDOR, admin access) have a session to use.
         self._phase("auth", "Authenticated session (self-register + login)")
@@ -266,6 +288,27 @@ class PentestAgent:
     def pivot_phase(self) -> None:
         """Run one pivot wave: findings become targeted follow-ups."""
         self._run_pivot_wave()
+
+    def chain_phase(self, max_steps_per_finding: int = 6) -> list[Finding]:
+        """Run impact chains on confirmed findings (bounded, non-destructive).
+
+        A detection says 'injectable'; an impact proof says 'I used it and
+        here is what the server did'. Chains fire at the same sink the
+        detection used, with marker-canary success conditions only — nothing
+        destructive, nothing exfiltrated beyond a marker string.
+        """
+        from .chains import run_chains
+        self._phase("chain", "Exploit chaining: authorized impact proofs")
+        before = len(self.findings)
+        impacts = run_chains(self.client, self.findings,
+                             max_steps_per_finding=max_steps_per_finding)
+        self.findings.extend(impacts)
+        n = len(self.findings) - before
+        if n:
+            print(f"    [chain] {n} impact proof(s) confirmed")
+        else:
+            print("    [chain] no impact proven beyond detection")
+        return impacts
 
     def finalize(self) -> dict:
         """Dedupe, attach PoCs, write reports, and return the result dict."""
@@ -309,6 +352,9 @@ class PentestAgent:
 
         def on_module(name: str, findings: list[Finding]) -> None:
             n = len(findings)
+            rec = self._module_ledger.setdefault(name, {"runs": 0, "findings": 0})
+            rec["runs"] += 1
+            rec["findings"] += n
             sev = sum(1 for f in findings if f.severity in ("critical", "high"))
             if n:
                 print(f"    [{label}] {name}: {n} finding(s) ({sev} high/critical)")
@@ -402,10 +448,45 @@ class PentestAgent:
 
     # ------------------------------------------------------------- finalize
 
+    def coverage_ledger(self) -> dict:
+        """Prove nothing was missed: every registered module, run or not, why.
+
+        The answer to 'did you miss anything?' is data, not vibes — each
+        registered attack module appears here either under ``run`` (with run
+        and finding counts) or under ``not_run`` with an explicit reason.
+        """
+        from .attack import module_names
+        run = {n: dict(rec) for n, rec in sorted(self._module_ledger.items())}
+        not_run: list[dict] = []
+        for name in module_names():
+            if name in run:
+                continue
+            if name == "race_condition" and self.enable_race is False:
+                reason = "disabled via --no-race"
+            elif name == "smuggling" and self.enable_smuggling is False:
+                reason = "disabled via --no-smuggling"
+            elif name in ("dom_xss", "client_secrets", "client_redirect") \
+                    and self.enable_browser is False:
+                reason = "browser disabled via --no-browser"
+            else:
+                reason = "not executed this engagement"
+            not_run.append({"module": name, "reason": reason})
+        return {
+            "modules_registered": len(module_names()),
+            "modules_run": len(run),
+            "run": run,
+            "not_run": not_run,
+            "endpoints_enumerated": len(self.info.get("endpoints") or []),
+            "surface_inputs": len(self.info.get("surface") or []),
+        }
+
     def _finalize(self) -> dict:
         if self.browser is not None:
             self.browser.close()
         self.findings = sort_findings(self._dedupe(self.findings))
+        # Coverage ledger: the report must be able to show what ran and what
+        # was skipped (and why) — 'no gaps' is a claim we have to prove.
+        self.info["coverage"] = self.coverage_ledger()
         # Every finding carries a reproducible PoC: generate one from evidence
         # when the module didn't supply its own.
         for f in self.findings:

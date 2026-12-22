@@ -11,6 +11,7 @@ from . import advanced    # noqa: F401  (registers smuggling/race/logic/tls/comp
 from . import authz       # noqa: F401  (registers authenticated IDOR / mass assignment)
 from . import browser     # noqa: F401  (registers DOM XSS / client secrets / client redirect)
 from . import core        # noqa: F401  (registers the classic probe set)
+from . import infrastructure  # noqa: F401  (registers subdomain-takeover/csrf/websocket/cache-poisoning)
 from . import injection   # noqa: F401  (registers nosqli/ssti/cmdi/xxe/crlf/host-header)
 from . import modern      # noqa: F401  (registers blind-sqli/graphql/prototype-pollution)
 from . import rce         # noqa: F401  (registers file-upload/blind-cmdi/xpath/ldap)

@@ -157,6 +157,83 @@ writing the report and downgrades any that no longer demonstrate their effect
 to `suspected` (tagged `failed-recheck`). A finding is only worth reporting if
 it reproduces a second time.
 
+## Exploit chaining (find it, then prove impact)
+
+Detection says "injectable". zeroday goes one authorized step further and
+*demonstrates* the impact, bounded and non-destructive:
+
+| Detection | Impact proof (marker-based, never destructive) |
+|---|---|
+| SQLi | extract the DB version string through the sink |
+| Command injection | execute a marker `echo`/`id`, capture the output |
+| SSTI | evaluate `{{7*7*7*7*7*7*7}}` → `823543`, then read app config |
+| SSRF | reach cloud metadata (`169.254.169.254`) and record what identity leaks |
+| Path traversal | read a known file (`/etc/passwd`, `win.ini`) |
+| Default credentials | replay them and capture the authenticated session artifact |
+
+Each success lands as a `critical` **impact-proof** finding chained to its
+parent (`chain:<id>`), with its own request/response evidence. A step only
+reports when its success marker matches — attempted-but-unproven stays silent.
+In the interactive shell: `/exploit` (or the `exploit` agent tool).
+
+## The agent's soul (persistent identity)
+
+`SOUL.md` is who zeroday *is*: the kill chain it works, the evidence
+discipline it never breaks, the things it never does. Three layered files
+compose the identity — bundled (`SOUL.md` in the repo), user
+(`~/.zeroday/SOUL.md`), and project (`./SOUL.md` in the working directory,
+per-engagement rules). The combined soul is injected into every agent loop so
+the agent reasons *as* the same operator across sessions instead of being a
+blank harness re-told what it is each run. Inspect it live with `/soul`.
+
+## Source-code audit (SAST) — white-box meets black-box
+
+zeroday audits source as well as HTTP:
+
+```bash
+zeroday audit ./path/to/source            # audit-only mode
+zeroday <target> --source ./path/to/src   # fuse: source findings -> live hypotheses
+```
+
+A data-driven rule engine (secrets — AWS keys, private keys, tokens, DB URLs;
+injection sinks and dangerous functions for Python/JS/PHP/Java; weak crypto;
+debug flags) plus optional `semgrep` when installed. Source findings become
+black-box hypotheses (endpoint + parameter guesses) that the live scan then
+exercises — the white-box loop closes on the running app.
+
+## Scope gate (egress enforced on the wire)
+
+Every command (`run_command`) and request (`send_request`) the agent runs
+passes a scope check against the engagement target **before the process or
+request exists** — out-of-scope URLs, bare hosts, IPs, and Host-header
+overrides are blocked and recorded in the report (`scope_blocks`). Scope is
+enforced on the *actual egress*, not just on planner records.
+
+## Deception resistance
+
+`zeroday/deception.py` scores observations for honeypot/tarpit artifacts:
+known canary banners, impossibly-easy "wins" (a context-free root shell in a
+first response), and response times that monotonically inflate (tarpit). A
+win that smells like a trap is flagged, not celebrated.
+
+## External tool adapters
+
+When the binaries are installed, the agent can run **dalfox** (XSS),
+**sqlmap** (SQLi), **katana** (crawl), **nuclei** (templates), **ffuf**
+(directory fuzzing), and **nmap** (service scan) through
+`zeroday/tool_adapters.py` — in the shell via `/tool <name>` or the
+`run_tool` agent tool. Tool output is treated as a *lead*: it lands as
+`suspected` findings tagged `needs-verification` until our own modules prove
+it.
+
+## Coverage ledger (proof nothing was skipped)
+
+Every report carries a **coverage ledger**: each of the registered attack
+modules (44 today — from SQLi/XSS/SSRF to subdomain takeover, CSRF,
+WebSocket/CSWSH, and cache poisoning) listed with run and finding counts, and
+any module that did not run with an explicit reason (`--no-race`,
+`--no-browser`, ...). "No gaps" is data in the report, not a claim.
+
 ## The agent loop (fully autonomous, iterative)
 
 1. **Recon** — response headers, tech fingerprint, TLS cert (subject/issuer/SANs),
