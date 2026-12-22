@@ -239,7 +239,7 @@ def score(findings: list[dict], challenges: list[dict]) -> dict:
 def _render(sc: dict) -> str:
     lines: list[str] = []
     lines.append("=" * 66)
-    lines.append("ROBO 1.0 — JUICE SHOP BENCHMARK")
+    lines.append("zeroday — JUICE SHOP BENCHMARK")
     lines.append("=" * 66)
     lines.append(f"  Challenges total:            {sc['total']}")
     lines.append(f"  Scanner-relevant subset:     {sc['scanner_relevant']}")
@@ -264,7 +264,10 @@ def _render(sc: dict) -> str:
     return "\n".join(lines)
 
 
-def main(argv: list[str]) -> int:
+def main(argv: list[str] | None = None) -> int:
+    if argv is None:
+        import sys
+        argv = sys.argv
     if len(argv) < 3:
         print("usage: zeroday-benchmark <report.json> <challenges.yml>")
         return 2
