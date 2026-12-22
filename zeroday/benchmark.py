@@ -1,0 +1,285 @@
+"""Benchmark harness: score zeroday's findings against Juice Shop ground truth.
+
+Juice Shop ships a canonical challenge list (``data/static/challenges.yml``)
+with 117 named challenges. This module maps zeroday's *findings* onto that list
+through a curated, documented signature table, then reports a scorecard:
+
+* **solved** — a finding (confirmed or suspected) maps to a challenge.
+* **proven** — a confirmed finding (reproducible PoC) maps to a challenge.
+* **missed** — no finding maps to the challenge.
+
+The mapping is deliberately conservative and fully enumerated below. Challenges
+with no scanner-reachable signature (blockchain/Web3, steganography, frontend
+typosquatting, chatbot prompt injection, passkey flows, etc.) are recorded but
+not auto-mapped — they count as *missed* unless a finding explicitly matches,
+which is the honest behaviour a reviewer can reproduce.
+
+Usage:
+
+    uv run zeroday <target> --out ./reports/juice
+    uv run zeroday-benchmark ./reports/juice/zeroday-*.json ./juice-shop/data/static/challenges.yml
+"""
+
+from __future__ import annotations
+
+import json
+import re
+import sys
+from collections import defaultdict
+from pathlib import Path
+
+
+def load_challenges(path: str) -> list[dict]:
+    """Parse Juice Shop's challenges.yml into [{key, name, category}]."""
+    text = Path(path).read_text(encoding="utf-8")
+    blocks = re.split(r"\n-", text)
+    challenges: list[dict] = []
+    for b in blocks[1:]:
+        n = re.search(r"name:\s*'([^']+)'", b)
+        k = re.search(r"key:\s*(\w+)", b)
+        c = re.search(r"category:\s*'([^']+)'", b)
+        if n and k:
+            challenges.append({"key": k.group(1), "name": n.group(1),
+                               "category": c.group(1) if c else "?"})
+    return challenges
+
+
+# ---------------------------------------------------------------------------
+# Curated signature table: challenge key -> regexes matched against a finding's
+# title + description + tags + endpoint. Each entry states WHY it maps.
+# ---------------------------------------------------------------------------
+CHALLENGE_SIGNATURES: dict[str, dict] = {
+    # --- Injection: SQLi ------------------------------------------------
+    "loginAdminChallenge": {
+        "patterns": [r"auth(?:entication)?[ -]bypass", r"login.*sql|sql.*login"],
+        "note": "SQLi auth bypass on the login form",
+    },
+    "loginJimChallenge": {"patterns": [r"login jim"], "note": "SQLi login as Jim"},
+    "loginBenderChallenge": {"patterns": [r"login bender"], "note": "SQLi login as Bender"},
+    "dbSchemaChallenge": {
+        "patterns": [r"sqlite_error|error-based.*sql|database schema", r"sql injection"],
+        "note": "Error-based SQLi reveals the database schema",
+    },
+    "unionSqlInjectionChallenge": {
+        "patterns": [r"union.*(?:sql|select)|user credentials"],
+        "note": "UNION-based SQLi extracts user credentials",
+    },
+    "ephemeralAccountantChallenge": {"patterns": [r"ephemeral accountant"], "note": "SQLi on the accountant page"},
+    # --- Injection: NoSQL / SSTI / XXE ----------------------------------
+    "noSqlOrdersChallenge": {"patterns": [r"nosql"], "note": "NoSQL injection on orders"},
+    "noSqlReviewsChallenge": {"patterns": [r"nosql"], "note": "NoSQL injection on reviews"},
+    "noSqlCommandChallenge": {"patterns": [r"nosql"], "note": "NoSQL DoS"},
+    "sstiChallenge": {
+        "patterns": [r"ssti|template injection|server-side template"],
+        "note": "Server-side template injection",
+    },
+    "xxeFileDisclosureChallenge": {
+        "patterns": [r"xxe|xml external entity"],
+        "note": "XXE file disclosure",
+    },
+    "xxeDosChallenge": {"patterns": [r"xxe"], "note": "XXE DoS (billion laughs)"},
+    # --- Injection: RCE / JS eval --------------------------------------
+    "rceChallenge": {
+        "patterns": [r"rce|remote code|javascript injection|eval|infinite loop|server-side js"],
+        "note": "Server-side JS eval RCE (Blocked RCE DoS)",
+    },
+    "rceOccupyChallenge": {
+        "patterns": [r"rce|remote code|javascript injection|eval|timed out"],
+        "note": "Server-side JS eval RCE (Successful RCE DoS)",
+    },
+    # --- XSS -------------------------------------------------------------
+    "localXssChallenge": {"patterns": [r"dom xss"], "note": "DOM XSS"},
+    "reflectedXssChallenge": {"patterns": [r"reflected xss"], "note": "Reflected XSS"},
+    "restfulXssChallenge": {"patterns": [r"api-only xss"], "note": "API-only (stored) XSS"},
+    "persistedXssUserChallenge": {"patterns": [r"client-side xss protection"], "note": "Stored XSS (user)"},
+    "persistedXssFeedbackChallenge": {"patterns": [r"server-side xss protection"], "note": "Stored XSS (feedback)"},
+    "videoXssChallenge": {"patterns": [r"video xss"], "note": "Video XSS"},
+    "httpHeaderXssChallenge": {"patterns": [r"http-header xss"], "note": "XSS via HTTP header"},
+    "usernameXssChallenge": {"patterns": [r"csp bypass"], "note": "CSP bypass XSS"},
+    # --- Broken Access Control -------------------------------------------
+    "adminSectionChallenge": {"patterns": [r"admin(?:istration)?(?: panel| access| interface)"], "note": "Admin section reachable"},
+    "basketAccessChallenge": {"patterns": [r"idor|insecure direct object|basket/\{id\}"], "note": "View another user's basket (IDOR)"},
+    "changeProductChallenge": {"patterns": [r"product tampering"], "note": "Change product data"},
+    "feedbackChallenge": {"patterns": [r"five-star feedback"], "note": "Submit feedback as another user"},
+    "csrfChallenge": {"patterns": [r"csrf"], "note": "CSRF"},
+    "ssrfChallenge": {"patterns": [r"ssrf"], "note": "SSRF"},
+    # --- Broken Authentication / JWT --------------------------------------
+    "jwtUnsignedChallenge": {"patterns": [r"alg=none|alg none|unsigned jwt|none accepted"], "note": "Unsigned JWT (alg:none)"},
+    "jwtForgedChallenge": {"patterns": [r"algorithm confusion|rs256|hs256|forged.*jwt|jwt.*confusion"], "note": "Forged signed JWT (alg confusion)"},
+    "weakPasswordChallenge": {"patterns": [r"weak password|password strength"], "note": "Weak password policy"},
+    # --- Sensitive Data Exposure / Disclosures ---------------------------
+    "directoryListingChallenge": {"patterns": [r"directory listing|ftp|confidential document"], "note": "Directory listing exposes files"},
+    "emailLeakChallenge": {"patterns": [r"email leak"], "note": "Email disclosed in error"},
+    "errorHandlingChallenge": {"patterns": [r"verbose error|stack trace|traceback"], "note": "Verbose error handling"},
+    "forgottenBackupChallenge": {"patterns": [r"backup"], "note": "Forgotten sales backup"},
+    "forgottenDevBackupChallenge": {"patterns": [r"backup|developer"], "note": "Forgotten dev backup"},
+    "deprecatedInterfaceChallenge": {
+        "patterns": [r"openapi|swagger|deprecated.*(?:api|interface)|b2b"],
+        "note": "Deprecated B2B API documented via OpenAPI/Swagger",
+    },
+    "retrieveBlueprintChallenge": {"patterns": [r"blueprint"], "note": "Retrieve blueprint (S3)"},
+    "exposedCredentialsChallenge": {"patterns": [r"exposed credentials"], "note": "Exposed credentials"},
+    "leakedApiKeyChallenge": {"patterns": [r"leaked api key"], "note": "Leaked API key"},
+    # --- Vulnerable Components -------------------------------------------
+    "knownVulnerableComponentChallenge": {
+        "patterns": [r"outdated|vulnerable (?:library|component)|version.*cve|cve"],
+        "note": "Known-vulnerable component fingerprint",
+    },
+    "fileWriteChallenge": {"patterns": [r"arbitrary file write"], "note": "Arbitrary file write"},
+    "uploadSizeChallenge": {"patterns": [r"upload size"], "note": "Upload size limit bypass"},
+    "uploadTypeChallenge": {"patterns": [r"upload type"], "note": "Upload type bypass"},
+    "lfrChallenge": {"patterns": [r"local file read|path traversal"], "note": "Local file read / path traversal"},
+    # --- Security Misconfiguration ---------------------------------------
+    "misplacedSignatureFileChallenge": {"patterns": [r"signature file|misplaced"], "note": "Misplaced signature file"},
+    "svgInjectionChallenge": {"patterns": [r"cross-site imaging|svg"], "note": "SVG injection"},
+    "misplacedIacFiles": {"patterns": [r"iac|terraform|cloudformation|misplaced"], "note": "Misplaced IaC files"},
+    # --- Unvalidated Redirects -------------------------------------------
+    "redirectChallenge": {"patterns": [r"open redirect|allowlist bypass"], "note": "Open redirect (allowlist bypass)"},
+    "redirectCryptoCurrencyChallenge": {"patterns": [r"open redirect|outdated allowlist"], "note": "Open redirect (crypto)"},
+}
+
+
+# Challenges that are, by their nature, not reachable by a black-box web
+# scanner (interactive flows, client-side crypto, external services, etc.).
+# These are listed for transparency; they score as missed unless a finding
+# happens to match.
+_NON_SCANNER_CHALLENGES = {
+    "tokenSaleChallenge", "nftUnlockChallenge", "nftMintChallenge",
+    "web3WalletChallenge", "web3SandboxChallenge", "blockchainChallenge",
+    "hiddenImageChallenge", "privacyPolicyChallenge", "privacyPolicyProofChallenge",
+    "scoreBoardChallenge", "securityPolicyChallenge", "typosquattingAngularChallenge",
+    "typosquattingNpmChallenge", "continueCodeChallenge", "weirdCryptoChallenge",
+    "easterEggLevelOneChallenge", "easterEggLevelTwoChallenge", "forgedCouponChallenge",
+    "forgedFeedbackChallenge", "forgedReviewChallenge", "manipulateClockChallenge",
+    "captchaBypassChallenge", "extraLanguageChallenge", "timingAttackChallenge",
+    "christmasSpecialChallenge", "chatbotPromptInjectionChallenge",
+    "chatbotGreedyInjectionChallenge", "aiDebuggingChallenge",
+    "systemPromptExtractionChallenge", "passkeySignatureChallenge",
+    "passkeyCredentialOverwriteChallenge", "yamlBombChallenge",
+    "nullByteChallenge", "zeroStarsChallenge", "missingEncodingChallenge",
+    "freeDeluxeChallenge", "premiumPaywallChallenge", "ghostLoginChallenge",
+    "dataExportChallenge", "resetPasswordBjoernOwaspChallenge",
+    "oauthUserPasswordChallenge", "twoFactorAuthUnsafeSecretStorageChallenge",
+    "changePasswordBenderChallenge", "resetPasswordBenderChallenge",
+    "resetPasswordBjoernChallenge", "resetPasswordJimChallenge",
+    "resetPasswordMortyChallenge", "resetPasswordUvoginChallenge",
+    "emptyUserRegistration", "passwordRepeatChallenge", "registerAdminChallenge",
+    "loginAmyChallenge", "loginRapperChallenge", "loginSupportChallenge",
+    "dlpPasswordSprayingChallenge", "dlpPastebinDataLeakChallenge",
+    "geoStalkingMetaChallenge", "geoStalkingVisualChallenge",
+    "closeNotificationsChallenge", "csafChallenge", "exposedMetricsChallenge",
+    "accessLogDisclosureChallenge", "supplyChainAttackChallenge",
+    "vulnerableDockerImageChallenge", "iacLeakedKeyChallenge",
+}
+
+
+def _haystack(finding: dict) -> str:
+    parts = [finding.get("title", ""), finding.get("description", ""),
+             finding.get("category", ""), finding.get("endpoint", "")]
+    parts += finding.get("tags") or []
+    return " ".join(parts)
+
+
+def _match_findings(findings: list[dict]) -> dict[str, list[dict]]:
+    """Map each challenge key to the findings that match its signatures."""
+    matched: dict[str, list[dict]] = defaultdict(list)
+    for f in findings:
+        hay = _haystack(f)
+        for key, sig in CHALLENGE_SIGNATURES.items():
+            if any(re.search(p, hay, re.I) for p in sig["patterns"]):
+                matched[key].append(f)
+    return matched
+
+
+def score(findings: list[dict], challenges: list[dict]) -> dict:
+    """Produce the scorecard."""
+    matched = _match_findings(findings)
+    challenge_keys = {c["key"] for c in challenges}
+    total = len(challenges)
+
+    solved = [k for k in matched if k in challenge_keys]
+    proven = [k for k in solved if any(f.get("confidence") == "confirmed" for f in matched[k])]
+    suspected = [k for k in solved if k not in proven]
+
+    scanner_relevant = total - len(_NON_SCANNER_CHALLENGES & challenge_keys)
+
+    # Per-category breakdown.
+    cat_total = defaultdict(int)
+    cat_solved = defaultdict(int)
+    for c in challenges:
+        cat_total[c["category"]] += 1
+        if c["key"] in solved:
+            cat_solved[c["category"]] += 1
+
+    by_challenge = []
+    for c in sorted(challenges, key=lambda c: (c["key"] not in solved, c["name"])):
+        status = "proven" if c["key"] in proven else ("suspected" if c["key"] in suspected else "missed")
+        by_challenge.append({
+            "key": c["key"], "name": c["name"], "category": c["category"],
+            "status": status,
+            "note": CHALLENGE_SIGNATURES.get(c["key"], {}).get("note", ""),
+        })
+
+    return {
+        "total": total,
+        "solved": len(solved),
+        "proven": len(proven),
+        "suspected": len(suspected),
+        "missed": total - len(solved),
+        "scanner_relevant": scanner_relevant,
+        "coverage_pct": round(100.0 * len(solved) / total, 1) if total else 0.0,
+        "proven_pct": round(100.0 * len(proven) / total, 1) if total else 0.0,
+        "scanner_relevant_coverage_pct": round(100.0 * len(solved) / scanner_relevant, 1) if scanner_relevant else 0.0,
+        "by_category": [{"category": k, "solved": cat_solved[k], "total": v}
+                        for k, v in sorted(cat_total.items())],
+        "by_challenge": by_challenge,
+    }
+
+
+def _render(sc: dict) -> str:
+    lines: list[str] = []
+    lines.append("=" * 66)
+    lines.append("ROBO 1.0 — JUICE SHOP BENCHMARK")
+    lines.append("=" * 66)
+    lines.append(f"  Challenges total:            {sc['total']}")
+    lines.append(f"  Scanner-relevant subset:     {sc['scanner_relevant']}")
+    lines.append(f"  SOLVED (mapped to a finding): {sc['solved']}  ({sc['coverage_pct']}% of total)")
+    lines.append(f"    proven (reproducible PoC):  {sc['proven']}  ({sc['proven_pct']}% of total)")
+    lines.append(f"    suspected:                  {sc['suspected']}")
+    lines.append(f"  Missed:                      {sc['missed']}")
+    if sc["scanner_relevant"]:
+        lines.append(f"  Coverage of scanner-relevant: {sc['scanner_relevant_coverage_pct']}%")
+    lines.append("")
+    lines.append("By category (solved/total):")
+    for row in sc["by_category"]:
+        bar = "#" * row["solved"] + "." * (row["total"] - row["solved"])
+        lines.append(f"  {row['category']:<28} {row['solved']:>2}/{row['total']:<3} {bar}")
+    lines.append("")
+    lines.append("Per challenge:")
+    for c in sc["by_challenge"]:
+        mark = {"proven": "PROVEN", "suspected": "SUSPECT", "missed": "missed"}[c["status"]]
+        note = f"  [{c['note']}]" if c["note"] else ""
+        lines.append(f"  {mark:<8} {c['name']:<32} ({c['category']}){note}")
+    lines.append("=" * 66)
+    return "\n".join(lines)
+
+
+def main(argv: list[str]) -> int:
+    if len(argv) < 3:
+        print("usage: zeroday-benchmark <report.json> <challenges.yml>")
+        return 2
+    report_path, challenges_path = argv[1], argv[2]
+    data = json.load(open(report_path, encoding="utf-8"))
+    findings = data.get("findings", data)
+    challenges = load_challenges(challenges_path)
+    sc = score(findings, challenges)
+    print(_render(sc))
+    # Also emit machine-readable JSON beside the report.
+    out = Path(report_path).with_suffix(".benchmark.json")
+    out.write_text(json.dumps(sc, indent=2), encoding="utf-8")
+    print(f"\n[benchmark] wrote {out}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

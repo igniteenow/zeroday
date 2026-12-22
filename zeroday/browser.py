@@ -1,0 +1,434 @@
+"""Headless-browser capability layer (Playwright).
+
+This is the layer that gives zeroday client-side coverage a pure-HTTP scanner
+fundamentally cannot reach — and that ARTEX's own benchmark losses are made of:
+
+* **DOM XSS with *execution proof*** — a payload that actually runs in the
+  browser and fires a unique callback, not just a reflected string.
+* **Reflected-into-sink detection** — a canary that reaches `innerHTML` /
+  `document.write` / `insertAdjacentHTML` even when sanitization blocks
+  execution (reported as *suspected*, never *confirmed*).
+* **Client-side secret scan** — localStorage / sessionStorage / cookie secrets.
+* **Client-side redirect** — open redirects that only a JS engine triggers.
+
+Fail-closed by design: if Playwright or a usable browser is missing, every
+method degrades to empty results instead of raising, and the rest of the
+engagement keeps running. Drives the system Edge/Chrome via Playwright
+``channel=`` so no bundled-browser download is required.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+from urllib.parse import urlencode
+
+from .findings import Evidence, Finding
+
+# The instrumentation script injected before every page load. It:
+#   (1) records every write to a DOM XSS sink (with the data), and
+#   (2) provides a flag slot our execution-canary payloads set.
+_INSTRUMENT = r"""
+(() => {
+  window.__ROBO_SINKS__ = [];
+  window.__ROBO_XSS_HIT__ = null;
+  const mark = (sink, data) => {
+    try {
+      const s = (typeof data === 'string') ? data : String(data);
+      window.__ROBO_SINKS__.push({ sink: sink, data: s.slice(0, 300) });
+    } catch (e) {}
+  };
+  try {
+    const desc = (proto, prop) => {
+      try { return Object.getOwnPropertyDescriptor(proto, prop); } catch (e) { return null; }
+    };
+    const ih = desc(Element.prototype, 'innerHTML');
+    if (ih && ih.set) {
+      Object.defineProperty(Element.prototype, 'innerHTML', {
+        set(v) { mark('innerHTML', v); ih.set.call(this, v); },
+        get() { return ih.get.call(this); },
+        configurable: true
+      });
+    }
+    const oh = desc(Element.prototype, 'outerHTML');
+    if (oh && oh.set) {
+      Object.defineProperty(Element.prototype, 'outerHTML', {
+        set(v) { mark('outerHTML', v); oh.set.call(this, v); },
+        get() { return oh.get.call(this); },
+        configurable: true
+      });
+    }
+  } catch (e) {}
+  try {
+    const ia = Element.prototype.insertAdjacentHTML;
+    Element.prototype.insertAdjacentHTML = function (pos, html) {
+      mark('insertAdjacentHTML', html);
+      return ia.call(this, pos, html);
+    };
+  } catch (e) {}
+  try {
+    const dw = document.write;
+    document.write = function () {
+      for (const a of arguments) mark('document.write', a);
+      return dw.apply(this, arguments);
+    };
+    const dl = document.writeln;
+    document.writeln = function () {
+      for (const a of arguments) mark('document.writeln', a);
+      return dl.apply(this, arguments);
+    };
+  } catch (e) {}
+})();
+"""
+
+# Execution canaries: each sets a unique console marker AND a global flag when
+# actually executed by a browser. The console marker survives navigation, so a
+# page that redirects after triggering XSS is still caught.
+_CANARY_FMT = "window.__ROBO_XSS_HIT__='{tok}';console.log('__ROBO_XSS_CONFIRMED_{tok}__')"
+_CANARY_PAYLOADS = [
+    '<img src=x onerror="{c}">',
+    '"><img src=x onerror="{c}">',
+    "'><svg/onload={c}>",
+    '"><svg/onload={c}>',
+    '"><body onload="{c}">',
+    "javascript:{c}",
+]
+
+# Secret patterns found in client-side storage.
+_SECRET_PATTERNS = [
+    (re.compile(r"eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}"), "JWT token"),
+    (re.compile(r"\bAKIA[0-9A-Z]{16}\b"), "AWS access key"),
+    (re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----"), "private key"),
+    (re.compile(r"\b(xox[baprs]-|gh[pousr]_)[A-Za-z0-9]{10,}\b"), "API token"),
+    (re.compile(r"\bapi[_-]?key\s*[:=]\s*['\"]?[A-Za-z0-9_\-]{16,}"), "API key"),
+    (re.compile(r"\b(secret|password|passwd|pwd)\s*[:=]\s*['\"][^'\"]{4,}"), "credential"),
+]
+
+
+def _token() -> str:
+    import secrets
+    return secrets.token_hex(6)
+
+
+# Client-side routes that commonly reflect a query parameter into a DOM sink.
+# Hash-routed SPAs (Angular/React) reflect on routes like ``/#/search?q=`` that
+# API-path enumeration never discovers, so these are probed explicitly.
+COMMON_CLIENT_ROUTES = [
+    "/", "/search", "/login", "/register", "/signup", "/signin",
+    "/account", "/profile", "/admin", "/dashboard", "/home", "/settings",
+]
+COMMON_XSS_PARAMS = ["q", "search", "query", "name", "id", "msg", "ref", "next", "redirect", "url"]
+
+
+class Browser:
+    """A lazily-launched, fail-closed headless browser."""
+
+    def __init__(self, base_url: str, timeout_ms: int = 20000):
+        self.base_url = base_url.rstrip("/")
+        self.timeout_ms = timeout_ms
+        self._pw = None
+        self._browser = None
+        self._page = None
+        self._available: bool | None = None
+        self._console: list[str] = []
+
+    # ------------------------------------------------------------ lifecycle
+
+    def _ensure(self) -> bool:
+        """Launch the browser once; return False (and stay quiet) if impossible."""
+        if self._browser is not None:
+            return True
+        if self._available is False:
+            return False
+        try:
+            from playwright.sync_api import sync_playwright  # noqa: PLC0415
+        except Exception:
+            self._available = False
+            return False
+        try:
+            self._pw = sync_playwright().start()
+            launched = None
+            for channel in ("msedge", "chrome", None):  # None = bundled chromium
+                try:
+                    kw = {"headless": True}
+                    if channel:
+                        kw["channel"] = channel
+                    launched = self._pw.chromium.launch(**kw)
+                    break
+                except Exception:
+                    continue
+            if launched is None:
+                self._available = False
+                return False
+            self._browser = launched
+            ctx = self._browser.new_context(ignore_https_errors=True)
+            self._page = ctx.new_page()
+            self._page.set_default_timeout(self.timeout_ms)
+            self._page.on("console", self._on_console)
+            self._available = True
+            return True
+        except Exception:
+            self._available = False
+            return False
+
+    def _on_console(self, msg) -> None:
+        try:
+            self._console.append(msg.text)
+        except Exception:
+            pass
+
+    @property
+    def available(self) -> bool:
+        return self._ensure()
+
+    # ------------------------------------------------------------ primitives
+
+    def _goto(self, url: str, settle_ms: int = 2000, fresh: bool = False) -> bool:
+        try:
+            self._page.add_init_script(_INSTRUMENT)
+        except Exception:
+            pass
+        if fresh:
+            # Force a full unload first: an SPA treats a change of only the URL
+            # hash as a same-document navigation, so `window` state (our canary
+            # flag) would otherwise leak across probes.
+            try:
+                self._page.goto("about:blank", wait_until="domcontentloaded", timeout=10000)
+            except Exception:
+                pass
+        try:
+            self._page.goto(url, wait_until="domcontentloaded", timeout=self.timeout_ms)
+        except Exception:
+            # Navigation may have partially succeeded (e.g. networkidle timeout);
+            # still worth reading whatever rendered.
+            pass
+        # Client-side JS (Angular/React) hydrates after domcontentloaded; give
+        # it a bounded settle before reading sinks/console.
+        try:
+            self._page.wait_for_timeout(settle_ms)
+        except Exception:
+            pass
+        return True
+
+    def evaluate(self, js: str):
+        try:
+            return self._page.evaluate(js)
+        except Exception:
+            return None
+
+    def _storage(self) -> dict:
+        try:
+            return self._page.evaluate(
+                "() => ({"
+                "  localStorage: Object.fromEntries(Object.entries(localStorage)),"
+                "  sessionStorage: Object.fromEntries(Object.entries(sessionStorage)),"
+                "  cookie: document.cookie"
+                "})"
+            ) or {}
+        except Exception:
+            return {}
+
+    def close(self) -> None:
+        try:
+            if self._browser is not None:
+                self._browser.close()
+        except Exception:
+            pass
+        finally:
+            self._browser = None
+            self._page = None
+
+    # ------------------------------------------------------------ detection
+
+    def detect_dom_xss(self, surface: list[dict]) -> list[Finding]:
+        """Return DOM XSS findings with execution proof where possible.
+
+        Two-phase and navigation-efficient:
+        1. **Taint** — one navigation per route, every param carrying a *distinct*
+           marker, so a single sink read attributes which params reach a sink.
+        2. **Execution** — for each reflecting (route, param), replay with an
+           execution canary and look for the fired callback.
+        """
+        if not self.available:
+            return []
+        findings: list[Finding] = []
+
+        # Candidate (route, param-list) pairs: discovered surface + common routes.
+        routes: dict[str, list[str]] = {}
+        for r in COMMON_CLIENT_ROUTES:
+            routes[r] = list(COMMON_XSS_PARAMS)
+        for s in surface:
+            path = s.get("path", "")
+            if path:
+                params = s.get("params") or list(COMMON_XSS_PARAMS[:4])
+                routes.setdefault(path, [])
+                for p in params:
+                    if p not in routes[path]:
+                        routes[path].append(p)
+
+        # Phase 1: taint. One navigation per route with distinct markers.
+        # Hash-routed SPAs reflect at `#/route`, path-routed at `/route`; try
+        # hash first (SPAs dominate) and fall back to path only when nothing
+        # reflected. Unique markers make per-probe document resets unnecessary.
+        reflecting: list[tuple[str, str]] = []
+        for path, params in list(routes.items())[:24]:
+            markers = {p: f"__ROBO_MARK_{_token()}__" for p in params[:8]}
+            qs = urlencode(markers)
+            route = path.lstrip("/")
+            for form in (f"/#/{route}", f"/{route}"):
+                self._console.clear()
+                self._goto(f"{self.base_url}{form}?{qs}")
+                sinks = self.evaluate("window.__ROBO_SINKS__") or []
+                data = "".join((x.get("data") or "") for x in sinks if isinstance(x, dict))
+                hits = [p for p, m in markers.items()
+                        if m in data and (path, p) not in reflecting]
+                reflecting.extend((path, p) for p in hits)
+                if hits:
+                    break  # this routing form reflected; don't retry the other
+
+        # Phase 2: execution canary on each reflecting sink (hash-first).
+        # Grouped by sink-param: an SPA wildcard route often maps many routes to
+        # one reflecting component, so the same param is ONE vuln reachable on
+        # many paths — collapse to a single finding, not one per route alias.
+        confirmed_by_param: dict[str, tuple[str, list[str], str]] = {}
+        suspected_by_param: dict[str, tuple[str, list[str]]] = {}
+        for path, param in reflecting:
+            tok = _token()
+            route = path.lstrip("/")
+            executed = False
+            for tmpl in _CANARY_PAYLOADS:
+                payload = tmpl.format(c=_CANARY_FMT.format(tok=tok))
+                qs = urlencode({param: payload})
+                for form in (f"/#/{route}", f"/{route}"):
+                    self._console.clear()
+                    self._goto(f"{self.base_url}{form}?{qs}")
+                    fired = f"__ROBO_XSS_CONFIRMED_{tok}__" in "\n".join(self._console)
+                    flag = self.evaluate("window.__ROBO_XSS_HIT__")
+                    if fired or flag == tok:
+                        executed = True
+                        break
+                if executed:
+                    break
+            if executed:
+                cur = confirmed_by_param.get(param, (path, [], ""))
+                confirmed_by_param[param] = (cur[0], cur[1] + [path], tok)
+            else:
+                cur = suspected_by_param.get(param, (path, []))
+                suspected_by_param[param] = (cur[0], cur[1] + [path])
+
+        for param, (path, paths, tok) in confirmed_by_param.items():
+            routes_note = f" (reachable via {len(paths)} routes: {', '.join(sorted(paths)[:6])})" if len(paths) > 1 else ""
+            findings.append(Finding(
+                title="DOM XSS — payload executed (confirmed)",
+                severity="critical",
+                category="injection",
+                endpoint=f"{self.base_url}{path}?{param}=<payload>",
+                description=(
+                    f"Payload in parameter `{param}` executed in the browser "
+                    f"(callback fired){routes_note}. This is proof of cross-site scripting, not reflection."
+                ),
+                remediation="Encode/sanitize untrusted input on the client AND server; apply a strict CSP.",
+                evidence=Evidence(method="GET", url=f"{self.base_url}{path}?{param}=<payload>",
+                                  status=None, response_headers={},
+                                  response_body=f"callback fired: {tok}"),
+                tags=["xss", "dom-xss", "executed"],
+            ))
+        for param, (path, paths) in suspected_by_param.items():
+            routes_note = f" (reachable via {len(paths)} routes)" if len(paths) > 1 else ""
+            findings.append(Finding(
+                title="Reflected into DOM sink (potential DOM XSS)",
+                severity="high",
+                category="injection",
+                endpoint=f"{self.base_url}{path}?{param}=<marker>",
+                description=(
+                    f"Parameter `{param}` on `{path}` reached a DOM sink (innerHTML/"
+                    f"document.write){routes_note}. Execution may be blocked by sanitization "
+                    "or sink context; reported as suspected."
+                ),
+                remediation="HTML-encode dynamic content bound to innerHTML / document.write; prefer textContent and framework-safe bindings.",
+                evidence=Evidence(method="GET", url=f"{self.base_url}{path}?{param}=<marker>",
+                                  status=None, response_headers={},
+                                  response_body="marker reached DOM sink"),
+                confidence="suspected",
+                tags=["xss", "dom-xss", "sink"],
+            ))
+        return findings
+
+    def scan_client_secrets(self, pages: list[str]) -> list[Finding]:
+        """Scan client-side storage on visited pages for embedded secrets."""
+        if not self.available:
+            return []
+        findings: list[Finding] = []
+        targets = pages or [self.base_url + "/"]
+        for url in targets[:10]:
+            self._goto(url)
+            store = self._storage()
+            blobs: list[tuple[str, str]] = []
+            for scope, obj in (("localStorage", store.get("localStorage", {})),
+                               ("sessionStorage", store.get("sessionStorage", {}))):
+                if isinstance(obj, dict):
+                    for k, v in obj.items():
+                        blobs.append((f"{scope}:{k}", str(v)))
+            if store.get("cookie"):
+                blobs.append(("cookie", str(store["cookie"])))
+            for where, val in blobs:
+                for pat, label in _SECRET_PATTERNS:
+                    m = pat.search(val)
+                    if m:
+                        findings.append(Finding(
+                            title=f"Sensitive data in client storage ({label})",
+                            severity="high",
+                            category="identification-and-authentication",
+                            endpoint=url,
+                            description=(
+                                f"A value matching `{label}` was found in {where}. "
+                                "Secrets in client-side storage are readable by any XSS or by anyone with device access."
+                            ),
+                            remediation="Move secrets server-side; store only short-lived, scoped tokens in memory, never in localStorage.",
+                            evidence=Evidence(method="GET", url=url, status=None,
+                                              response_headers={}, response_body=val[:200]),
+                            tags=["client-storage", "secret"],
+                        ))
+                        break
+        return findings
+
+    def detect_client_redirect(self, surface: list[dict]) -> list[Finding]:
+        """Detect open redirects that only a JS engine triggers."""
+        if not self.available:
+            return []
+        findings: list[Finding] = []
+        evil = "https://evil.example.com/"
+        redir_params = {"url", "uri", "next", "redirect", "return", "returnurl",
+                        "returnto", "r", "goto", "callback", "dest", "target", "continue"}
+        seen: set[tuple[str, str]] = set()
+        for s in surface:
+            path = s.get("path", "")
+            for p in s.get("params", []):
+                if p.lower() not in redir_params:
+                    continue
+                key = (path, p)
+                if key in seen:
+                    continue
+                seen.add(key)
+                url = f"{self.base_url}{path}?{urlencode({p: evil})}"
+                self._goto(url)
+                try:
+                    final = self._page.url
+                except Exception:
+                    continue
+                if final.startswith(evil) or ("evil.example.com" in final):
+                    findings.append(Finding(
+                        title="Client-side open redirect (confirmed)",
+                        severity="medium",
+                        category="broken-access-control",
+                        endpoint=url,
+                        description=(
+                            f"Parameter `{p}` caused the client to navigate to `{final}` "
+                            "— an open redirect that only a JS engine triggers."
+                        ),
+                        remediation="Validate/allow-list redirect targets server-side; never navigate to untrusted input client-side.",
+                        evidence=Evidence(method="GET", url=url, status=None,
+                                          response_headers={}, response_body=f"final: {final}"),
+                        tags=["open-redirect", "client-side"],
+                    ))
+        return findings

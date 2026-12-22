@@ -1,0 +1,220 @@
+"""Rate-limited, evidence-capturing HTTP client.
+
+Every request records the exact request/response into a transcript so that a
+finding can always point at the observed request and response that produced it.
+Redirects are NOT followed automatically: each hop is handled explicitly so the
+agent never silently leaves the authorized scope.
+"""
+
+from __future__ import annotations
+
+import time
+from dataclasses import dataclass, field
+from typing import Any
+from urllib.parse import urljoin, urlsplit, urlunsplit
+
+import requests
+import urllib3
+
+# Never fail on a self-signed cert during an authorized test, but record it.
+urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
+
+DEFAULT_HEADERS = {
+    "User-Agent": (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+        "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
+    ),
+    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+    "Accept-Language": "en-US,en;q=0.9",
+}
+
+# Cap on response bodies stored in the audit transcript (findings still keep
+# their own full evidence snippets independently of this).
+TRANSCRIPT_BODY_CAP = 200_000
+
+
+@dataclass
+class Record:
+    method: str
+    url: str
+    request_headers: dict[str, str] = field(default_factory=dict)
+    request_body: str | None = None
+    status: int | None = None
+    response_headers: dict[str, str] = field(default_factory=dict)
+    response_body: str = ""
+    error: str | None = None
+
+
+class HttpClient:
+    def __init__(
+        self,
+        base_url: str,
+        rate_limit: float = 0.15,
+        timeout: float = 10.0,
+        verify_tls: bool = False,
+    ) -> None:
+        self.base_url = base_url.rstrip("/")
+        self.rate_limit = rate_limit
+        self.timeout = timeout
+        self.verify_tls = verify_tls
+        self.session = requests.Session()
+        self.session.headers.update(DEFAULT_HEADERS)
+        self.transcript: list[Record] = []
+        self._last_request = 0.0
+        # Stateful auth-retry: when set, a 401/403 response triggers a single
+        # retry with these headers appended (the "read error → fix → retry"
+        # step of an authenticated multi-step flow).
+        self._auth_headers: dict[str, str] = {}
+
+    def set_auth_headers(self, headers: dict[str, str]) -> None:
+        """Attach authenticated-session headers for automatic 401/403 retry."""
+        self._auth_headers = dict(headers or {})
+
+    def _throttle(self) -> None:
+        elapsed = time.monotonic() - self._last_request
+        if elapsed < self.rate_limit:
+            time.sleep(self.rate_limit - elapsed)
+
+    def _record(
+        self,
+        method: str,
+        url: str,
+        req_headers: dict[str, str],
+        resp: requests.Response | None,
+        error: str | None = None,
+        body: str | None = None,
+    ) -> Record:
+        rec = Record(method=method, url=url, request_headers=req_headers)
+        if resp is not None:
+            rec.status = resp.status_code
+            rec.response_headers = dict(resp.headers)
+            try:
+                # Cap the stored body: the transcript is an audit trail, and
+                # multi-MB asset/bundle responses are never useful verbatim.
+                rec.response_body = resp.text[:TRANSCRIPT_BODY_CAP]
+            except Exception:
+                rec.response_body = resp.content[:TRANSCRIPT_BODY_CAP].decode("utf-8", "replace")
+        if error:
+            rec.error = error
+        if body:
+            rec.request_body = body
+        self.transcript.append(rec)
+        return rec
+
+    def request(
+        self,
+        method: str,
+        url: str,
+        *,
+        params: dict[str, Any] | None = None,
+        data: Any = None,
+        json: Any = None,
+        files: Any = None,
+        headers: dict[str, str] | None = None,
+        allow_redirects: bool = False,
+        retry_auth: bool = False,
+    ) -> requests.Response | None:
+        """Perform one request; returns a Response or None on transport error.
+
+        ``retry_auth=True`` enables the *stateful auth-retry*: on a 401/403 the
+        request is retried once with the session's auth headers (see
+        ``set_auth_headers``). It is opt-in because auth-differential modules
+        (JWT forging, IDOR baselines) must observe the *unauthenticated* result
+        precisely and would be corrupted by a silent retry.
+        """
+        if not url.startswith(("http://", "https://")):
+            url = urljoin(self.base_url + "/", url.lstrip("/"))
+        self._throttle()
+        merged = {**DEFAULT_HEADERS, **(headers or {})}
+        try:
+            resp = self.session.request(
+                method,
+                url,
+                params=params,
+                data=data,
+                json=json,
+                files=files,
+                headers=merged,
+                timeout=self.timeout,
+                verify=self.verify_tls,
+                allow_redirects=allow_redirects,
+            )
+        except requests.RequestException as e:
+            self._record(method, url, merged, None, error=str(e))
+            return None
+        self._record(method, url, merged, resp)
+
+        # Stateful auth-retry (opt-in): if the first attempt was rejected, we
+        # hold a session, and we did not already send its auth, retry once with
+        # the auth headers merged in. Both attempts are recorded.
+        auth = self._auth_headers
+        if retry_auth and auth:
+            already_authed = any(k.lower() in {kk.lower() for kk in merged} for k in auth)
+            if (resp is not None and resp.status_code in (401, 403) and not already_authed):
+                merged2 = {**merged, **auth}
+                try:
+                    resp = self.session.request(
+                        method,
+                        url,
+                        params=params,
+                        data=data,
+                        json=json,
+                        files=files,
+                        headers=merged2,
+                        timeout=self.timeout,
+                        verify=self.verify_tls,
+                        allow_redirects=allow_redirects,
+                    )
+                except requests.RequestException as e:
+                    self._record(method, url, merged2, None, error=str(e))
+                    return None
+                self._record(method, url, merged2, resp)
+        return resp
+
+    def authed_get(self, url: str, **kw: Any) -> requests.Response | None:
+        """GET with stateful auth-retry (401/403 → retry with session auth)."""
+        return self.request("GET", url, retry_auth=True, **kw)
+
+    def authed_post(self, url: str, **kw: Any) -> requests.Response | None:
+        """POST with stateful auth-retry (401/403 → retry with session auth)."""
+        return self.request("POST", url, retry_auth=True, **kw)
+
+    def get(self, url: str, **kw: Any) -> requests.Response | None:
+        return self.request("GET", url, **kw)
+
+    def post(self, url: str, **kw: Any) -> requests.Response | None:
+        return self.request("POST", url, **kw)
+
+    def head(self, url: str, **kw: Any) -> requests.Response | None:
+        return self.request("HEAD", url, **kw)
+
+    def options(self, url: str, **kw: Any) -> requests.Response | None:
+        return self.request("OPTIONS", url, **kw)
+
+    def follow_same_origin(self, url: str, max_hops: int = 5) -> requests.Response | None:
+        """Follow redirects manually, refusing to leave the target origin."""
+        target = urlsplit(self.base_url)
+        current = url
+        resp = None
+        for _ in range(max_hops):
+            resp = self.get(current)
+            if resp is None:
+                return None
+            if resp.status_code not in (301, 302, 303, 307, 308):
+                return resp
+            location = resp.headers.get("Location")
+            if not location:
+                return resp
+            nxt = urljoin(current, location)
+            nxt_split = urlsplit(nxt)
+            if nxt_split.scheme not in ("http", "https"):
+                return resp
+            if nxt_split.netloc != target.netloc:
+                # Off-origin redirect: do not follow, but keep the response
+                # that showed it (caller can report open redirect).
+                return resp
+            current = urlunsplit((nxt_split.scheme, nxt_split.netloc, nxt_split.path, nxt_split.query, ""))
+        return resp
+
+    def same_origin(self, url: str) -> bool:
+        return urlsplit(url).netloc == urlsplit(self.base_url).netloc

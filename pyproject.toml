@@ -1,0 +1,30 @@
+[project]
+name = "zeroday"
+version = "1.0.0"
+description = "Fully autonomous end-to-end web application pentest agent: recon, fingerprinting, WAF detection, enumeration, evidence-backed probes, optional LLM reasoning, and professional reporting."
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "requests>=2.31,<3",
+    "beautifulsoup4>=4.12,<5",
+    "PyYAML>=6.0,<7",
+]
+
+[project.optional-dependencies]
+test = [
+    "pytest>=8,<9",
+]
+browser = [
+    "playwright>=1.40,<2",
+]
+
+[project.scripts]
+zeroday = "zeroday.cli:main"
+zeroday-benchmark = "zeroday.benchmark:main"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["zeroday"]

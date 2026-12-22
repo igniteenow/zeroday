@@ -1,0 +1,157 @@
+# zeroday
+
+An **autonomous, end-to-end web application pentest agent**. One command runs
+the whole engagement with no human check-ins: passive recon, stack fingerprinting,
+WAF/CDN detection, endpoint enumeration, evidence-backed vulnerability probing,
+an **iterative plan → attack → observe → pivot → re-attack loop**, an optional LLM
+reasoning layer, and professional reporting (JSON + Markdown + self-contained HTML)
+plus a full request/response audit trail.
+
+**Every finding ships a reproducible proof of concept (a ready-to-run `curl`
+command), not just an assertion.** A finding is "confirmed" only when the response
+demonstrates the flaw — or, for blind/SSRF classes, when an out-of-band canary
+proves it — otherwise it is labeled "suspected".
+
+## Install (any OS — Linux, macOS, Windows)
+
+Runs anywhere Python 3.10+ runs. Dependencies are minimal: `requests`,
+`beautifulsoup4`, `PyYAML` — everything else is stdlib (plus Playwright as an
+optional extra for the browser-based modules).
+
+```bash
+cd zeroday
+
+# editable install into a project venv (recommended)
+uv venv && uv pip install -e .
+
+# or a plain pip install into your active environment
+pip install -e .
+
+# or run straight from a checkout, no install at all
+uv run zeroday --version
+```
+
+Cross-platform notes: on Windows the venv interpreter is
+`.venv\Scripts\python.exe` (`.venv/bin/python` on macOS/Linux), but `uv run` and
+the `zeroday` console script behave identically on all three OSes. The
+external toolchain (`nmap`/`nuclei`/`ffuf`/`whatweb`) is auto-detected on your
+`PATH` and skipped when absent, so the native scanners run everywhere even with
+no extra tools installed.
+
+## Run
+
+```bash
+zeroday https://target.example.com
+# or
+uv run zeroday http://127.0.0.1:5001 --depth 1 --out ./reports
+```
+
+Options: `--depth` (crawl depth), `--rate` (seconds/request), `--timeout`,
+`--verify-tls`, `--out` (report dir), `--scope FILE`, `--wordlist FILE`,
+`--waves N` (iterative attack waves, default 2), `--no-toolchain`, `--llm` /
+`--no-llm`, `--model`, `--base-url`.
+
+## Run it as an agent (interactive / ReAct), not a harness
+
+The one-shot `zeroday <target>` is a fixed pipeline. For a **live agent**
+that plans, acts, observes, and adapts — and that you can steer — use the
+interactive shell:
+
+```bash
+zeroday --interactive http://127.0.0.1:5001
+# or
+zeroday shell http://127.0.0.1:5001          # alias
+# start with an objective already loaded
+zeroday --interactive --goal "find and prove every injection and auth bug" http://127.0.0.1:5001
+```
+
+Inside the shell you can drive the agent by hand (`/recon`, `/enumerate`,
+`/modules`, `/attack sqli jwt`, `/findings`, `/report`) or hand it a goal
+(`/goal "…"`) and let it run its **think → act → observe** loop. With an LLM
+configured (see below) the model chooses each next tool call from what it has
+observed; without one it falls back to the deterministic autopilot.
+
+The agent's tools (also usable headless via the loop) are: `recon`, `enumerate`,
+`list_modules`, `attack`, `pivot`, `run_command` (arbitrary shell for
+nmap/nuclei/curl/…), `get_findings`, and `report`.
+
+## The agent loop (fully autonomous, iterative)
+
+1. **Recon** — response headers, tech fingerprint, TLS cert (subject/issuer/SANs),
+   `robots.txt` / `sitemap.xml` / `security.txt`.
+2. **WAF/CDN** — Cloudflare, AWS, Akamai, Imperva, Sucuri, F5, and proxy detection.
+3. **Toolchain** — auto-detects and runs `nmap`, `nuclei`, `ffuf`, `whatweb` when
+   installed (gracefully skipped otherwise; the native scanners always run).
+4. **Enumeration** — common/sensitive paths, link crawling, input-surface
+   extraction, directory-listing detection.
+5. **Reason → Decide** — a target model and falsifiable hypotheses, scored into an
+   ordered attack plan. **Every registered attack module runs** (hypothesis-triggered
+   ones first, then a coverage sweep so nothing is silently skipped).
+6. **Attack (wave 1)** — evidence-capturing probes across OWASP Top 10 + logic bugs,
+   smuggling, race conditions, blind SQLi, GraphQL, prototype pollution, and SSRF
+   (proven out-of-band via a callback canary).
+7. **Pivot → re-attack (waves 2..N)** — findings from wave 1 are turned into
+   *targeted* follow-ups (specific endpoint + parameter) and re-attacked, until a
+   wave adds no new findings or `--waves` is exhausted.
+8. **Report** — JSON + Markdown + HTML, every finding with a reproducible PoC, plus
+   a `.transcript.jsonl` audit trail of every request/response.
+
+## LLM reasoning layer (optional, fail-closed)
+
+The agent runs fully without an LLM. To enable the "smart" layer, point it at any
+OpenAI-compatible endpoint via environment variables:
+
+```bash
+export PENTEST_LLM_API_KEY="..."          # or OPENAI_API_KEY
+export PENTEST_LLM_BASE_URL="https://api.deepseek.com/v1"   # or OPENAI_BASE_URL
+export PENTEST_LLM_MODEL="deepseek-chat"  # default: gpt-4o-mini
+```
+
+Works with OpenAI, DeepSeek, OpenRouter, Ollama, LM Studio, etc. No key set →
+deterministic mode, still a complete report.
+
+When the LLM is enabled it also drives the **pivot step**: after wave 1 it reads
+the actual findings and proposes targeted follow-up checks (specific endpoint +
+parameter), so the loop adapts to what it found instead of re-running the same
+checklist.
+
+### Out-of-band SSRF proof
+
+SSRF is proven, not guessed: the agent injects a unique callback URL into every
+URL-accepting parameter and confirms the flaw only when the callback receives
+that token. Against a localhost target it spins up a loopback listener; for
+remote targets set a public collaborator URL:
+
+```bash
+export PENTEST_CALLBACK_URL="https://your-collaborator.example"  # unique token is appended
+```
+
+## Demo (proof-of-concept target)
+
+```bash
+# terminal 1 — intentionally-vulnerable app on :5001
+python demo/app.py
+
+# terminal 2 — scan it (one-shot) or drive it as an agent
+uv run zeroday http://127.0.0.1:5001 --depth 1 --out ./reports
+uv run zeroday --interactive http://127.0.0.1:5001
+```
+
+The demo is deliberately vulnerable (reflected XSS, error-based + blind SQLi, SSRF,
+open redirect, path traversal, SSTI, command injection, XXE, IDOR, unauthenticated
+admin, default credentials, JWT alg=none, traceback disclosure, and more) so a
+single run demonstrates the full kill chain. **Never deploy it.**
+
+## Safety model
+
+- Benign detection payloads only — no exploitation, no exfiltration, no destructive actions.
+- Redirects are followed manually and never leave the target origin.
+- Rate-limited by default; configurable.
+- Scope ledger (`--scope`) is recorded in the report; the audit trail makes every
+  request attributable.
+
+## Tests
+
+```bash
+uv run pytest tests/ -q
+```

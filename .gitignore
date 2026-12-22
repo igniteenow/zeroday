@@ -1,0 +1,11 @@
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+zeroday-*.json
+zeroday-*.md
+zeroday-*.html
+reports/
+*.log
+*.transcript.jsonl
+.DS_Store

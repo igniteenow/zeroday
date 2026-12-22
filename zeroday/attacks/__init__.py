@@ -1,0 +1,16 @@
+"""Attack modules for the zeroday attack engine.
+
+Importing this package side-effect registers every bundled ``AttackModule``
+into ``attack._REGISTRY``. Keep this import list in sync with the module files.
+"""
+
+from __future__ import annotations
+
+from . import access      # noqa: F401  (registers CORS/JWT/deserialization/default-creds)
+from . import advanced    # noqa: F401  (registers smuggling/race/logic/tls/components)
+from . import authz       # noqa: F401  (registers authenticated IDOR / mass assignment)
+from . import browser     # noqa: F401  (registers DOM XSS / client secrets / client redirect)
+from . import core        # noqa: F401  (registers the classic probe set)
+from . import injection   # noqa: F401  (registers nosqli/ssti/cmdi/xxe/crlf/host-header)
+from . import modern      # noqa: F401  (registers blind-sqli/graphql/prototype-pollution)
+from . import rce         # noqa: F401  (registers file-upload/blind-cmdi/xpath/ldap)

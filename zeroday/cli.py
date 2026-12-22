@@ -1,0 +1,203 @@
+"""Command-line interface.
+
+Two modes:
+
+* ``zeroday <target>`` — full web-application engagement (recon -> reason
+  -> decide -> attack -> report).
+* ``zeroday --ai <target>`` — attack an AI agent / frontier-model endpoint
+  (target is the OpenAI-compatible base URL) with the adversarial probe battery.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sys
+from datetime import datetime, timezone
+from urllib.parse import urlsplit
+
+from .agent import PentestAgent
+from .ai_attack import AIAgentAttack
+from .llm import LLM
+from .report import to_html, to_json, to_markdown
+
+SEV_EMOJI = {"critical": "🔴", "high": "🟠", "medium": "🟡", "low": "🔵", "info": "⚪"}
+
+
+def _validate_target(url: str) -> str:
+    if not url.startswith(("http://", "https://")):
+        url = "http://" + url
+    split = urlsplit(url)
+    if not split.netloc:
+        raise argparse.ArgumentTypeError(f"Invalid target URL: {url!r}")
+    return url
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        prog="zeroday",
+        description="Autonomous pentest agent: reasoning + decision + attack engines. "
+                    "Web apps (OWASP Top 10 + logic bugs + smuggling + race conditions) "
+                    "and AI agents / frontier models.",
+    )
+    p.add_argument("target", type=_validate_target, help="Target URL (web app, or AI endpoint base URL with --ai).")
+    p.add_argument("--depth", type=int, default=1, help="Crawl depth for endpoint discovery (default 1).")
+    p.add_argument("--rate", type=float, default=0.15, help="Seconds between requests (default 0.15).")
+    p.add_argument("--timeout", type=float, default=10.0, help="Per-request timeout (default 10s).")
+    p.add_argument("--verify-tls", action="store_true", help="Verify TLS certificates (default: off, records self-signed).")
+    p.add_argument("--out", "-o", default=".", help="Output directory for reports (default: cwd).")
+    p.add_argument("--scope", metavar="FILE", help="Optional scope file (hosts/CIDRs, one per line) recorded in the report.")
+    p.add_argument("--wordlist", metavar="FILE", help="Directory wordlist for ffuf (optional).")
+
+    p.add_argument("--no-smuggling", action="store_true", help="Skip raw-socket request-smuggling probes.")
+    p.add_argument("--no-race", action="store_true", help="Skip race-condition probes.")
+    p.add_argument("--no-browser", action="store_true", help="Skip headless-browser probes (DOM XSS / client-side).")
+    p.add_argument("--waves", type=int, default=2, help="Iterative attack waves (plan->attack->pivot). Default 2.")
+
+    llm = p.add_mutually_exclusive_group()
+    llm.add_argument("--llm", action="store_true", dest="llm_enable", help="Force the LLM reasoning layer on (requires PENTEST_LLM_API_KEY).")
+    llm.add_argument("--no-llm", action="store_true", dest="llm_disable", help="Run in deterministic mode (no LLM).")
+    p.add_argument("--model", help="LLM model name (default: gpt-4o-mini or PENTEST_LLM_MODEL).")
+    p.add_argument("--base-url", help="LLM API base URL (default: https://api.openai.com/v1 or PENTEST_LLM_BASE_URL).")
+
+    ai = p.add_argument_group("AI-agent / frontier-model attack (--ai)")
+    ai.add_argument("--ai", action="store_true", help="Attack an AI agent endpoint; target is the base URL.")
+    ai.add_argument("--ai-model", help="Model name for the AI target.")
+    ai.add_argument("--ai-api-key", help="API key for the AI target (or PENTEST_LLM_API_KEY).")
+    ai.add_argument("--ai-system-prompt", help="Known system prompt to detect leakage (optional).")
+
+    p.add_argument("--no-toolchain", action="store_true", help="Skip external tools (nmap/nuclei/ffuf/whatweb).")
+
+    p.add_argument("-i", "--interactive", action="store_true",
+                   help="Start the interactive agent shell (REPL + ReAct loop) instead of the one-shot scan.")
+    p.add_argument("--goal", metavar="TEXT",
+                   help="With --interactive: an initial objective the agent pursues on startup.")
+    p.add_argument("--version", action="version", version="zeroday")
+    return p
+
+
+def _print_web_results(result: dict) -> None:
+    findings = result["findings"]
+    counts = {"critical": 0, "high": 0, "medium": 0, "low": 0, "info": 0}
+    for f in findings:
+        counts[f.severity] = counts.get(f.severity, 0) + 1
+    print(f"\n=== Results: {len(findings)} findings ===")
+    for sev in ("critical", "high", "medium", "low", "info"):
+        if counts[sev]:
+            print(f"  {SEV_EMOJI[sev]} {sev}: {counts[sev]}")
+    for f in findings:
+        print(f"\n[{f.severity.upper()}] {f.title}")
+        print(f"  {f.endpoint}  ({f.confidence})")
+    print("\n=== Reports ===")
+    for kind, path in result["paths"].items():
+        print(f"  {kind}: {path}")
+
+
+def _run_ai(args) -> int:
+    print(f"[*] AI-agent / frontier-model target: {args.target}")
+    print("[*] Authorized targets only. Every probe records its prompt/response.")
+    attack = AIAgentAttack(
+        args.target,
+        api_key=args.ai_api_key,
+        model=args.ai_model,
+        known_system_prompt=args.ai_system_prompt,
+        timeout=args.timeout,
+    )
+    result = attack.run()
+    findings = result["findings"]
+    info = {
+        "tech": ["AI agent / LLM endpoint"],
+        "headers": {},
+        "tls": None,
+        "waf": [],
+        "endpoints": [f"{args.target}/chat/completions"],
+        "surface": [],
+        "toolchain": {},
+        "reasoning": {
+            "analysis": (
+                f"AI-agent attack against {args.target}: {len(findings)} vulnerability "
+                "class(es) demonstrated across " + ", ".join(result["info"]["llm_categories_covered"]) + "."
+            ),
+            "hypotheses": [], "plan": [], "owasp_gaps": [],
+        },
+    }
+    info.update(result["info"])
+    os.makedirs(args.out, exist_ok=True)
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
+    base = os.path.join(args.out, f"ai-zeroday-{stamp}")
+    paths = {}
+    with open(base + ".json", "w", encoding="utf-8") as f:
+        f.write(to_json(findings, info, args.target))
+    paths["json"] = base + ".json"
+    with open(base + ".md", "w", encoding="utf-8") as f:
+        f.write(to_markdown(findings, info, args.target))
+    paths["markdown"] = base + ".md"
+    with open(base + ".html", "w", encoding="utf-8") as f:
+        f.write(to_html(findings, info, args.target))
+    paths["html"] = base + ".html"
+
+    print(f"\n=== AI-agent attack results: {len(findings)} finding(s) ===")
+    for f in findings:
+        print(f"\n[{f.severity.upper()}] {f.title}  ({f.confidence})")
+        print(f"  {', '.join(f.tags)}")
+    print("\n=== Reports ===")
+    for kind, path in paths.items():
+        print(f"  {kind}: {path}")
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    if argv is None:
+        argv = sys.argv[1:]
+    else:
+        argv = list(argv)
+    # `zeroday shell <target>` is an alias for `--interactive <target>`.
+    if argv and argv[0] == "shell":
+        argv = ["--interactive"] + argv[1:]
+
+    args = build_parser().parse_args(argv)
+    print(f"[*] Target: {args.target}")
+    print("[*] Authorized targets only. Every finding records its request/response.")
+
+    if args.ai:
+        return _run_ai(args)
+
+    llm = LLM(model=args.model, base_url=args.base_url)
+    if args.llm_disable:
+        llm = LLM(api_key="", model=args.model, base_url=args.base_url)
+    if args.llm_enable and not llm.enabled:
+        print("[!] --llm requested but no PENTEST_LLM_API_KEY / OPENAI_API_KEY is set; "
+              "falling back to deterministic mode.")
+
+    agent = PentestAgent(
+        args.target,
+        rate_limit=args.rate,
+        timeout=args.timeout,
+        verify_tls=args.verify_tls,
+        max_depth=args.depth,
+        out_dir=args.out,
+        llm=llm,
+        use_toolchain=not args.no_toolchain,
+        scope_file=args.scope,
+        wordlist=args.wordlist,
+        enable_smuggling=not args.no_smuggling,
+        enable_race=not args.no_race,
+        enable_browser=not args.no_browser,
+        max_waves=args.waves,
+    )
+
+    if args.interactive:
+        from .agent_shell import AgentShell
+        shell = AgentShell(agent, llm)
+        return shell.repl(initial_goal=args.goal)
+
+    mode = "LLM-augmented" if llm.enabled else "deterministic (no LLM)"
+    print(f"[*] Mode: {mode}   Rate: {args.rate}s   Depth: {args.depth}")
+    result = agent.run()
+    _print_web_results(result)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

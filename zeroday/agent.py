@@ -1,0 +1,362 @@
+"""Pentest engine: reasoning -> decision -> attack -> report.
+
+The three-engine loop:
+
+1. **Recon** — passive fingerprinting, WAF/CDN, optional external toolchain,
+   endpoint enumeration, and input-surface extraction (unchanged).
+2. **Reasoning** — ``ReasoningEngine`` turns recon into a target model and a set
+   of falsifiable hypotheses (rule-based, optionally augmented by the LLM).
+3. **Decision** — ``DecisionEngine`` scores the hypotheses and emits an ordered
+   attack plan with a rationale per step.
+4. **Attack** — ``AttackEngine`` executes the plan through evidence-capturing
+   modules, producing ``Finding`` objects with reproducible request/response.
+5. **Report** — JSON + Markdown + HTML + transcript, now including the OWASP
+   coverage map and the full reasoning/decision trace.
+
+The loop runs to completion without human check-ins; the LLM layer is optional
+and fail-closed (deterministic reasoning runs when no key is configured).
+"""
+
+from __future__ import annotations
+
+import json
+import os
+from dataclasses import asdict
+from datetime import datetime, timezone
+from urllib.parse import urlsplit
+
+from .attack import AttackContext, AttackEngine
+from .browser import Browser
+from .engine import DecisionEngine, ReasoningEngine
+from .enumeration import COMMON_PATHS, enumerate_endpoints
+from .findings import Finding, build_poc, sort_findings
+from .http_client import HttpClient
+from .llm import LLM
+from .raw_http import RawHTTP
+from .recon import recon
+from .report import to_html, to_json, to_markdown
+from .session import Session
+from .toolchain import collect as collect_toolchain
+from .waf import detect_waf
+
+
+class PentestAgent:
+    def __init__(
+        self,
+        target: str,
+        *,
+        rate_limit: float = 0.15,
+        timeout: float = 10.0,
+        verify_tls: bool = False,
+        max_depth: int = 1,
+        out_dir: str = ".",
+        llm: LLM | None = None,
+        use_toolchain: bool = True,
+        scope_file: str | None = None,
+        wordlist: str | None = None,
+        enable_smuggling: bool = True,
+        enable_race: bool = True,
+        enable_browser: bool = True,
+        max_waves: int = 2,
+    ) -> None:
+        self.target = target
+        self.client = HttpClient(target, rate_limit=rate_limit, timeout=timeout, verify_tls=verify_tls)
+        self.raw = RawHTTP(target, timeout=timeout, verify_tls=verify_tls)
+        self.max_depth = max_depth
+        self.out_dir = out_dir
+        self.llm = llm
+        self.use_toolchain = use_toolchain
+        self.scope_file = scope_file
+        self.wordlist = wordlist
+        self.enable_smuggling = enable_smuggling
+        self.enable_race = enable_race
+        self.enable_browser = enable_browser
+        self.max_waves = max_waves
+        self.browser: Browser | None = Browser(target) if enable_browser else None
+        self.session: Session | None = None
+        self.findings: list[Finding] = []
+        self.info: dict = {
+            "tech": [],
+            "headers": {},
+            "tls": None,
+            "waf": [],
+            "public_files": [],
+            "endpoints": [],
+            "surface": [],
+            "toolchain": {},
+        }
+
+    # ------------------------------------------------------------------ run
+
+    def run(self) -> dict:
+        """Run the full engagement (the one-shot pipeline).
+
+        The same steps are exposed as granular methods (``recon_phase``,
+        ``enumerate_phase``, ``plan_phase``, ``attack_phase``, ``pivot_phase``,
+        ``finalize``) so the interactive agent shell can drive them individually
+        as tools rather than as a fixed batch.
+        """
+        self.recon_phase()
+        self.enumerate_phase()
+        plan = self.plan_phase()
+        self.attack_phase(plan)
+
+        # Iterative loop: turn what wave 1 found into targeted follow-ups and
+        # re-attack, until a wave adds no new findings or the budget is spent.
+        for wave in range(2, self.max_waves + 1):
+            before = len(self.findings)
+            self._phase("pivot", f"Pivot: wave {wave} — targeted follow-ups from findings")
+            self.pivot_phase()
+            if len(self.findings) == before:
+                print(f"    [pivot] wave {wave}: no new findings — converged")
+                break
+
+        return self.finalize()
+
+    # ------------------------------------------------------------ phases
+    # Each phase is exposed as a callable step so an agent can interleave
+    # planning, observation, and targeted attacks instead of running the
+    # whole engagement in one fixed order.
+
+    def recon_phase(self) -> list[Finding]:
+        """Recon, WAF/CDN detection, and the optional external toolchain."""
+        self._phase("recon", "Recon & fingerprinting")
+        rec_findings, info = recon(self.client)
+        self.findings.extend(rec_findings)
+        self.info.update(info)
+
+        self._phase("waf", "WAF/CDN detection")
+        self.info["waf"] = detect_waf(self.client)
+
+        if self.use_toolchain:
+            self._phase("toolchain", "External toolchain (nmap/nuclei/ffuf/whatweb)")
+            self._run_toolchain()
+        return rec_findings
+
+    def enumerate_phase(self) -> tuple[list[Finding], list[str], list[dict]]:
+        """Endpoint enumeration + input-surface extraction + best-effort auth."""
+        self._phase("enum", "Endpoint enumeration & input surface")
+        enum_findings, endpoints, surface = enumerate_endpoints(self.client, max_depth=self.max_depth)
+        self.findings.extend(enum_findings)
+        self.info["endpoints"] = endpoints
+        self.info["surface"] = surface
+
+        # Authenticate best-effort (self-register + login) so auth-gated modules
+        # (JWT forging, authenticated IDOR, admin access) have a session to use.
+        self._phase("auth", "Authenticated session (self-register + login)")
+        self.session = Session(self.client).attempt(surface, endpoints)
+        if self.session.authenticated:
+            self.session.apply_to_client()
+            # Stateful auth-retry: any 401/403 from an auth-gated module now
+            # auto-retries with the session's Bearer JWT.
+            self.client.set_auth_headers(self.session.auth_headers)
+            print(f"    [auth] authenticated as {self.session.email}"
+                  f"{' (JWT held)' if self.session.jwt else ''}")
+        else:
+            print("    [auth] no authenticated session (auth modules run unauthenticated)")
+        return enum_findings, endpoints, surface
+
+    def plan_phase(self):
+        """Reasoning + decision: build hypotheses and emit an ordered attack plan."""
+        self._phase("reason", "Reasoning: build target model & hypotheses")
+        reasoner = ReasoningEngine(self.llm)
+        reasoning = reasoner.analyze(self.info, self.target, prior=self.findings)
+        hypotheses = reasoning["hypotheses"]
+
+        self._phase("decide", "Decision: prioritize attack plan")
+        decision = DecisionEngine()
+        plan = decision.plan(hypotheses, self.info)
+        self._store_trace(reasoning, hypotheses, plan, decision)
+        return plan
+
+    def attack_phase(self, plan) -> None:
+        """Execute the attack plan (wave 1)."""
+        self._phase("attack", "Attack: wave 1 (evidence-driven modules)")
+        self._run_attack_plan(plan)
+
+    def pivot_phase(self) -> None:
+        """Run one pivot wave: findings become targeted follow-ups."""
+        self._run_pivot_wave()
+
+    def finalize(self) -> dict:
+        """Dedupe, attach PoCs, write reports, and return the result dict."""
+        return self._finalize()
+
+    def _run_toolchain(self) -> None:
+        split = urlsplit(self.target)
+        host = split.hostname or ""
+        port = split.port
+        wordlist = self.wordlist
+        if not wordlist:
+            try:
+                wl_path = os.path.join(self.out_dir, ".zeroday-wordlist.txt")
+                os.makedirs(self.out_dir, exist_ok=True)
+                with open(wl_path, "w", encoding="utf-8") as f:
+                    for p in COMMON_PATHS:
+                        f.write(p.strip("/") + "\n")
+                wordlist = wl_path
+            except OSError:
+                wordlist = None
+        self.info["toolchain"] = collect_toolchain(self.target, host, port=port, wordlist=wordlist)
+
+    def _make_ctx(self, surface=None, endpoints=None) -> AttackContext:
+        return AttackContext(
+            client=self.client,
+            surface=surface if surface is not None else self.info.get("surface", []),
+            endpoints=endpoints if endpoints is not None else self.info.get("endpoints", []),
+            info=self.info,
+            raw=self.raw if self.enable_smuggling else None,
+            llm=self.llm,
+            target=self.target,
+            config={"enable_race": self.enable_race},
+            browser=self.browser,
+            session=self.session,
+        )
+
+    def _run_modules(self, names: list[str], ctx: AttackContext, label: str = "attack") -> list[Finding]:
+        engine = AttackEngine()
+        if self.enable_race is False:
+            names = [n for n in names if n != "race_condition"]
+
+        def on_module(name: str, findings: list[Finding]) -> None:
+            n = len(findings)
+            sev = sum(1 for f in findings if f.severity in ("critical", "high"))
+            if n:
+                print(f"    [{label}] {name}: {n} finding(s) ({sev} high/critical)")
+            else:
+                print(f"    [{label}] {name}: no findings")
+
+        return engine.run(ctx, names=names, on_module=on_module)
+
+    def run_modules(
+        self,
+        names: list[str],
+        surface: list[dict] | None = None,
+        endpoints: list[str] | None = None,
+        label: str = "agent",
+    ) -> list[Finding]:
+        """Run a named subset of attack modules against a (possibly narrowed)
+        surface, extend ``findings``, and return what they produced.
+
+        This is the granular entry point the interactive agent uses to attack
+        a specific endpoint/parameter set after observing earlier results.
+        """
+        ctx = self._make_ctx(surface=surface, endpoints=endpoints)
+        result = self._run_modules(names, ctx, label=label)
+        self.findings.extend(result)
+        return result
+
+    def _run_attack_plan(self, plan) -> None:
+        names = [step.module for step in plan]
+        result = self._run_modules(names, self._make_ctx(), label="attack")
+        self.findings.extend(result)
+        from .attack import AttackEngine
+        self.info["owasp_coverage"] = AttackEngine().owasp_coverage(names)
+
+    def _run_pivot_wave(self) -> None:
+        reasoner = ReasoningEngine(self.llm)
+        pivots = reasoner.pivot(self.info, self.target, self.findings)
+        if not pivots:
+            print("    [pivot] no follow-ups proposed — converged")
+            return
+
+        # Build a narrow, targeted context from the pivot sinks so modules aim
+        # at exactly the endpoint/parameter the pivot named.
+        surface: list[dict] = []
+        endpoints: list[str] = []
+        for h in pivots:
+            if not h.endpoint:
+                continue
+            path = h.endpoint if h.endpoint.startswith("/") else "/" + h.endpoint
+            endpoints.append(path)
+            surface.append({"method": "GET", "path": path, "params": [h.param] if h.param else []})
+
+        names: list[str] = []
+        seen: set[str] = set()
+        for h in pivots:
+            if h.attack_class in seen:
+                continue
+            seen.add(h.attack_class)
+            names.append(h.attack_class)
+
+        if not names:
+            return
+
+        result = self._run_modules(names, self._make_ctx(surface=surface, endpoints=endpoints), label="pivot")
+        # Only keep findings that are genuinely new (by title + endpoint).
+        existing = {(f.title, f.endpoint) for f in self.findings}
+        added = [f for f in result if (f.title, f.endpoint) not in existing]
+        self.findings.extend(added)
+        self.info.setdefault("pivot_trace", []).append(
+            {"wave": len(self.info.get("pivot_trace", [])) + 1, "pivots": [
+                {"class": h.attack_class, "endpoint": h.endpoint, "param": h.param,
+                 "rationale": h.rationale, "source": h.source} for h in pivots
+            ], "new_findings": len(added)}
+        )
+
+    def _store_trace(self, reasoning, hypotheses, plan, decision) -> None:
+        self.info["reasoning"] = {
+            "analysis": reasoning.get("analysis", ""),
+            "hypotheses": [
+                {"class": h.attack_class, "confidence": h.confidence, "rationale": h.rationale,
+                 "owasp": h.owasp, "source": h.source}
+                for h in hypotheses
+            ],
+            "plan": [
+                {"module": s.module, "priority": round(s.priority, 2), "rationale": s.rationale}
+                for s in plan
+            ],
+            "owasp_gaps": decision.owasp_gaps(plan),
+        }
+        if reasoning.get("analysis") and (self.llm and self.llm.enabled):
+            self.info["executive_summary"] = reasoning["analysis"]
+
+    # ------------------------------------------------------------- finalize
+
+    def _finalize(self) -> dict:
+        if self.browser is not None:
+            self.browser.close()
+        self.findings = sort_findings(self._dedupe(self.findings))
+        # Every finding carries a reproducible PoC: generate one from evidence
+        # when the module didn't supply its own.
+        for f in self.findings:
+            if not f.poc:
+                f.poc = build_poc(f.evidence, f.endpoint)
+        os.makedirs(self.out_dir, exist_ok=True)
+        stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
+        base = os.path.join(self.out_dir, f"zeroday-{stamp}")
+        paths = {}
+        with open(base + ".json", "w", encoding="utf-8") as f:
+            f.write(to_json(self.findings, self.info, self.target))
+        paths["json"] = base + ".json"
+        with open(base + ".md", "w", encoding="utf-8") as f:
+            f.write(to_markdown(self.findings, self.info, self.target))
+        paths["markdown"] = base + ".md"
+        with open(base + ".html", "w", encoding="utf-8") as f:
+            f.write(to_html(self.findings, self.info, self.target))
+        paths["html"] = base + ".html"
+        with open(base + ".transcript.jsonl", "w", encoding="utf-8") as f:
+            for rec in self.client.transcript:
+                f.write(json.dumps(asdict(rec), default=str) + "\n")
+        paths["transcript"] = base + ".transcript.jsonl"
+        return {"findings": self.findings, "info": self.info, "paths": paths}
+
+    @staticmethod
+    def _dedupe(findings: list[Finding]) -> list[Finding]:
+        """Drop duplicate findings by (title, endpoint), keeping the stronger one.
+
+        A confirmed finding wins over a suspected duplicate of the same thing.
+        """
+        best: dict[tuple[str, str], Finding] = {}
+        for f in findings:
+            key = (f.title, f.endpoint)
+            if key not in best:
+                best[key] = f
+            elif f.confidence == "confirmed" and best[key].confidence != "confirmed":
+                best[key] = f
+        return list(best.values())
+
+    # ------------------------------------------------------------ progress
+
+    def _phase(self, key: str, label: str) -> None:
+        print(f"\n[=] {label}")
