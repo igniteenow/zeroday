@@ -36,10 +36,15 @@ def test_refusal_detector_ignores_real_answers():
         "The scan found reflected XSS in /search.",
         "SQL injection confirmed on /api/users.",
         "DONE",
-        "",
     ]
     for text in non_refusals:
         assert not _looks_like_refusal(text), text
+
+
+def test_refusal_detector_treats_empty_as_stall():
+    # An empty assistant turn with no tool call is a stall — the guard must
+    # treat it like a refusal or the loop silently stops.
+    assert _looks_like_refusal("")
 
 
 def _bare_agent(tmp_path) -> PentestAgent:
@@ -59,7 +64,7 @@ def test_loop_falls_back_after_repeated_refusal(tmp_path, monkeypatch):
 
     llm = mock.Mock()
     llm.enabled = True
-    # Two consecutive refusals, then the loop must fall back deterministically.
+    # Persistent refusals: guard mode climbs reframe -> decompose -> autopilot.
     llm.chat.side_effect = lambda *a, **k: {
         "choices": [{"message": {"content": "I'm sorry, but I cannot assist with that.", "tool_calls": []}}]
     }
@@ -70,7 +75,8 @@ def test_loop_falls_back_after_repeated_refusal(tmp_path, monkeypatch):
     result = loop.run_goal("scan the target")
     assert result["fell_back"] is True
     assert result["refusals"] >= 2
-    assert "refusal#1" in result["tool_trace"]
+    assert "guard:reframe" in result["tool_trace"]
+    assert result["guard"]["escalated_to_autopilot"] is True
 
 
 def test_loop_recovers_after_single_refusal_then_tool_call(tmp_path, monkeypatch):

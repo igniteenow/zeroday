@@ -456,7 +456,16 @@ class PentestAgent:
         and finding counts) or under ``not_run`` with an explicit reason.
         """
         from .attack import module_names
-        run = {n: dict(rec) for n, rec in sorted(self._module_ledger.items())}
+        run: dict[str, dict] = {}
+        for n, rec in sorted(self._module_ledger.items()):
+            # Scoped negative facts (adopted from ARTEX's outcome-scoped facts):
+            # a module that ran and found nothing is recorded as a scoped
+            # "no_issue_found" against THIS engagement's surface — evidence
+            # that the class was tested, not silently skipped.
+            run[n] = {
+                **rec,
+                "outcome": "reported" if rec["findings"] else "no_issue_found",
+            }
         not_run: list[dict] = []
         for name in module_names():
             if name in run:
@@ -546,6 +555,11 @@ class PentestAgent:
                     verified=(f.confidence == "confirmed"),
                     target=self.target,
                 )
+            # Bounded memory: after learning, compact so the store keeps only
+            # what is worth remembering (precise, important, recent).
+            pruned = self.knowledge.compact()
+            if pruned.get("pruned_by_age") or pruned.get("pruned_by_cap"):
+                self.info["memory_compaction"] = pruned
         except Exception:
             pass
 

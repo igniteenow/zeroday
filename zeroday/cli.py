@@ -80,6 +80,10 @@ def build_parser() -> argparse.ArgumentParser:
                    help="Start the interactive agent shell (REPL + ReAct loop) instead of the one-shot scan.")
     p.add_argument("--goal", metavar="TEXT",
                    help="With --interactive: an initial objective the agent pursues on startup.")
+    p.add_argument("--guard", choices=("off", "standard", "strict"), default=None,
+                   help="Guard mode for LLM refusals: standard=reframe+decompose+autopilot, "
+                        "strict=also rotate to PENTEST_LLM_FALLBACK_* model, off=legacy "
+                        "2-strike fallback. Default standard (or PENTEST_GUARD).")
 
     skills = p.add_argument_group("Skills (self-improvement)")
     skills.add_argument("--skills-dir", metavar="DIR",
@@ -210,6 +214,10 @@ def main(argv: list[str] | None = None) -> int:
     # `zeroday audit <path>` is an alias for `--audit-only --source <path>`.
     if argv and argv[0] == "audit":
         argv = ["--audit-only", "--source"] + argv[1:]
+    # `zeroday doctor` is an environment self-check (any OS).
+    if argv and argv[0] == "doctor":
+        from .doctor import main as doctor_main
+        return doctor_main(argv[1:])
 
     args = build_parser().parse_args(argv)
 
@@ -273,7 +281,7 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.interactive:
         from .agent_shell import AgentShell
-        shell = AgentShell(agent, llm)
+        shell = AgentShell(agent, llm, guard_mode=args.guard)
         return shell.repl(initial_goal=args.goal)
 
     mode = "LLM-augmented" if llm.enabled else "deterministic (no LLM)"

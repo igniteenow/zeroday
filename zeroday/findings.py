@@ -35,7 +35,20 @@ class Evidence:
             "status": self.status,
             "response_headers": self.response_headers,
             "response_body": self.body_snippet(),
+            # Hash-addressed evidence (adopted from ARTEX): the SHA-256 of the
+            # full response body makes the snapshot tamper-evident — a report
+            # written against this evidence can be verified offline.
+            "sha256": self.sha256(),
         }
+
+    def sha256(self) -> str:
+        """SHA-256 over the canonical request+response snapshot."""
+        import hashlib
+        canonical = (
+            f"{self.method} {self.url}\n{self.request_body or ''}\n"
+            f"{self.status}\n{self.response_body}"
+        )
+        return hashlib.sha256(canonical.encode("utf-8", "replace")).hexdigest()
 
 
 @dataclass

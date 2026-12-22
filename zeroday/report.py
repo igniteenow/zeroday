@@ -63,7 +63,9 @@ def _coverage_lines(coverage: dict) -> list[str]:
         "| Module | Runs | Findings |\n|---|---|---|",
     ]
     for name, rec in (coverage.get("run") or {}).items():
-        lines.append(f"| {name} | {rec.get('runs', 0)} | {rec.get('findings', 0)} |")
+        lines.append(
+            f"| {name} | {rec.get('runs', 0)} | {rec.get('findings', 0)} "
+            f"({rec.get('outcome', '')}) |")
     not_run = coverage.get("not_run") or []
     if not_run:
         lines.append("\n**Not executed:**")

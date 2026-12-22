@@ -169,12 +169,8 @@ def guess_api_surface(paths: set[str]) -> list[dict]:
     return surface
 
 
-def discover_api_surface(client: HttpClient, base_url: str, html_body: str, max_bundles: int = 12) -> list[dict]:
-    """Fetch same-origin JS bundles and recover the app's REST/API endpoints.
-
-    Returns a surface list (method/path/params) ready to feed the attack
-    battery. Never leaves the target origin. Capped to bound cost.
-    """
+def _same_origin_scripts(html_body: str, base_url: str) -> list[str]:
+    """Same-origin <script src> URLs from a page (bundle + sourcemap inputs)."""
     base_netloc = urlsplit(base_url).netloc
     soup = BeautifulSoup(html_body, "html.parser")
     scripts: list[str] = []
@@ -184,6 +180,16 @@ def discover_api_surface(client: HttpClient, base_url: str, html_body: str, max_
             u = urljoin(base_url, src)
             if urlsplit(u).netloc == base_netloc:
                 scripts.append(u)
+    return scripts
+
+
+def discover_api_surface(client: HttpClient, base_url: str, html_body: str, max_bundles: int = 12) -> list[dict]:
+    """Fetch same-origin JS bundles and recover the app's REST/API endpoints.
+
+    Returns a surface list (method/path/params) ready to feed the attack
+    battery. Never leaves the target origin. Capped to bound cost.
+    """
+    scripts = _same_origin_scripts(html_body, base_url)
     paths: set[str] = set()
     fetched = 0
     for su in scripts:
@@ -518,6 +524,15 @@ def enumerate_endpoints(
         for s in discover_api_surface(client, client.base_url, root_resp.text):
             endpoints.add(s["path"])
             surface.append(s)
+        # 3b. Sourcemap mining: <bundle>.js.map ships the original unminified
+        # sources — API route literals survive there when the minified bundle
+        # strips them.
+        from .param_mining import discover_sourcemap_paths
+        scripts = _same_origin_scripts(root_resp.text, client.base_url)
+        for p in discover_sourcemap_paths(client, client.base_url, scripts):
+            if p not in endpoints:
+                endpoints.add(p)
+                surface.append({"method": "GET", "path": p, "params": ["q", "id"]})
 
     # 4. OpenAPI/Swagger discovery: documented endpoints (including backend-only
     #    routes the frontend never references) with exact body-field names.
@@ -526,6 +541,28 @@ def enumerate_endpoints(
     for s in openapi_surface:
         endpoints.add(s["path"])
         surface.append(s)
+
+    # 5. Hidden-parameter mining (arjun-style): endpoints with no known params
+    #    are probed for unadvertised parameters via differential responses.
+    from .param_mining import mine_params
+    covered = {s["path"] for s in surface if s.get("params")}
+    bare_paths = [p for p in sorted(endpoints)
+                  if p not in covered and not p.startswith(".")][:10]
+    bare_paths += [s["path"] for s in surface
+                   if not s.get("params") and s["path"] not in bare_paths][:5]
+    for path in bare_paths:
+        url = urljoin(client.base_url + "/", path.lstrip("/"))
+        mined = mine_params(client, url)
+        if not mined:
+            continue
+        for s in surface:
+            if s["path"] == path:
+                for p in mined:
+                    if p not in s["params"]:
+                        s["params"].append(p)
+                break
+        else:
+            surface.append({"method": "GET", "path": path, "params": mined})
 
     # De-dupe surface entries.
     uniq: dict[tuple[str, str], dict] = {}

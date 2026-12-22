@@ -140,3 +140,22 @@ class LLM:
             return json.loads(m.group(0))
         except Exception:
             return None
+
+
+def fallback_llm(timeout: float = 60.0) -> "LLM | None":
+    """The guard-mode fallback brain, configured separately from the primary.
+
+    Read from ``PENTEST_LLM_FALLBACK_API_KEY`` / ``_BASE_URL`` / ``_MODEL``
+    (e.g. a local Ollama at http://localhost:11434/v1). Returns ``None`` when
+    unconfigured — rotation is simply skipped then.
+    """
+    key = _env("PENTEST_LLM_FALLBACK_API_KEY")
+    if not key:
+        return None
+    return LLM(
+        api_key=key,
+        base_url=_env("PENTEST_LLM_FALLBACK_BASE_URL",
+                      default="http://localhost:11434/v1"),
+        model=_env("PENTEST_LLM_FALLBACK_MODEL", default="llama3.1"),
+        timeout=timeout,
+    )

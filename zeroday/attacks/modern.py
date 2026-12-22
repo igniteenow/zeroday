@@ -176,7 +176,9 @@ class BlindSQLi(AttackModule):
 # GraphQL introspection / schema disclosure
 # ---------------------------------------------------------------------------
 
-GRAPHQL_PATHS = ("/graphql", "/graphiql", "/v1/graphql", "/api/graphql", "/gql")
+GRAPHQL_PATHS = ("/graphql", "/graphiql", "/v1/graphql", "/api/graphql", "/gql",
+                 # Discovery research additions: the common alternate consoles.
+                 "/graphql/console", "/playground", "/altair", "/graph", "/query")
 INTROSPECTION_QUERY = (
     '{"query":"query{__schema{queryType{name}types{name}}}\n","variables":{}}'
 )

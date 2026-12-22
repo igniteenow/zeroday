@@ -48,6 +48,8 @@ CREATE TABLE IF NOT EXISTS findings (
     evidence    TEXT,
     verified    INTEGER NOT NULL DEFAULT 0,
     target      TEXT NOT NULL,
+    importance  REAL NOT NULL DEFAULT 1.0,
+    hits        INTEGER NOT NULL DEFAULT 1,
     created_at  REAL NOT NULL
 );
 CREATE TABLE IF NOT EXISTS techniques (
@@ -62,6 +64,43 @@ CREATE INDEX IF NOT EXISTS idx_findings_technique ON findings(technique);
 CREATE INDEX IF NOT EXISTS idx_findings_target ON findings(target);
 """
 
+# Memory precision: how much a stored finding is worth remembering.
+# Severity drives the base weight; confidence and verification multiply it.
+_SEVERITY_WEIGHT = {"critical": 10.0, "high": 6.0, "medium": 3.0, "low": 1.0, "info": 0.5}
+
+
+def importance_of(severity: str, confidence: str, verified: bool) -> float:
+    """Score a finding's importance (recall ranking + retention decisions).
+
+    A confirmed, verified critical is the most precious memory (30.0); an
+    info-severity suspicion is nearly disposable (0.5). This is the store's
+    answer to 'remember precisely what matters' — the score decides what
+    survives compaction and what surfaces first in recall.
+    """
+    w = _SEVERITY_WEIGHT.get(severity, 1.0)
+    if confidence == "confirmed":
+        w *= 2.0
+    if verified:
+        w *= 1.5
+    return w
+
+
+def _migrate(conn: sqlite3.Connection) -> None:
+    """Bring older knowledge.db files forward (add importance/hits columns).
+
+    The importance index is created HERE, not in SCHEMA: an old database has
+    no ``importance`` column until this migration runs, so indexing it in the
+    initial executescript would crash on pre-existing stores (caught live).
+    """
+    cols = {r[1] for r in conn.execute("PRAGMA table_info(findings)")}
+    if "importance" not in cols:
+        conn.execute("ALTER TABLE findings ADD COLUMN importance REAL NOT NULL DEFAULT 1.0")
+    if "hits" not in cols:
+        conn.execute("ALTER TABLE findings ADD COLUMN hits INTEGER NOT NULL DEFAULT 1")
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_findings_importance ON findings(importance DESC)")
+    conn.commit()
+
 
 class KnowledgeStore:
     """A small, durable, queryable memory for assets, findings, and techniques."""
@@ -72,6 +111,7 @@ class KnowledgeStore:
         self._conn = sqlite3.connect(str(self.path))
         self._conn.row_factory = sqlite3.Row
         self._conn.executescript(SCHEMA)
+        _migrate(self._conn)
         self._conn.commit()
 
     # ------------------------------------------------------------------ write
@@ -90,22 +130,41 @@ class KnowledgeStore:
 
     def record_finding(self, finding, technique: str = "unknown", verified: bool = False,
                        target: str = "") -> None:
-        """Store one finding with provenance (technique + endpoint + evidence)."""
+        """Store one finding with provenance (technique + endpoint + evidence).
+
+        Memory precision: the same (title, endpoint, technique) is stored ONCE
+        with a ``hits`` counter and the best importance score — a second run
+        over the same ground refreshes the memory instead of duplicating it.
+        """
         ev = ""
         try:
             ev = json.dumps(finding.evidence.as_dict()) if getattr(finding, "evidence", None) else ""
         except Exception:
             ev = ""
-        self._conn.execute(
-            "INSERT INTO findings (title, severity, endpoint, category, technique, "
-            "confidence, poc, evidence, verified, target, created_at) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            (
-                finding.title, finding.severity, finding.endpoint, finding.category,
-                technique, finding.confidence, finding.poc, ev,
-                int(verified), target, time.time(),
-            ),
-        )
+        imp = importance_of(finding.severity, finding.confidence, verified)
+        cur = self._conn.execute(
+            "SELECT id, hits, importance FROM findings "
+            "WHERE title = ? AND endpoint = ? AND technique = ? AND target = ?",
+            (finding.title, finding.endpoint, technique, target),
+        ).fetchone()
+        if cur:
+            self._conn.execute(
+                "UPDATE findings SET hits = hits + 1, "
+                "importance = MAX(importance, ?), poc = ?, evidence = ?, "
+                "verified = MAX(verified, ?) WHERE id = ?",
+                (imp, finding.poc, ev, int(verified), cur["id"]),
+            )
+        else:
+            self._conn.execute(
+                "INSERT INTO findings (title, severity, endpoint, category, technique, "
+                "confidence, poc, evidence, verified, target, importance, created_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    finding.title, finding.severity, finding.endpoint, finding.category,
+                    technique, finding.confidence, finding.poc, ev,
+                    int(verified), target, imp, time.time(),
+                ),
+            )
         self._conn.commit()
 
     def record_technique(self, name: str, description: str = "", tags: list[str] | None = None) -> None:
@@ -146,9 +205,57 @@ class KnowledgeStore:
             params.extend([like, like, like, like])
         if where:
             q += " WHERE " + " AND ".join(where)
-        q += " ORDER BY created_at DESC LIMIT ?"
+        # Ranked recall: most important memories surface first, then freshest —
+        # the long-context window is ordered by what matters, not just time.
+        q += " ORDER BY importance DESC, created_at DESC LIMIT ?"
         params.append(limit)
         return [dict(r) for r in self._conn.execute(q, params).fetchall()]
+
+    # ------------------------------------------------------------ compaction
+
+    def compact(self, max_findings: int = 500, min_importance: float = 2.0,
+                max_age_days: float = 90.0) -> dict:
+        """Bounded memory: prune what is old AND unimportant, then cap the rest.
+
+        Two passes:
+        1. Drop findings older than ``max_age_days`` whose importance is below
+           ``min_importance`` (verified/confirmed findings are exempt — proven
+           memory is never expired).
+        2. If still over ``max_findings``, drop the lowest-importance,
+           oldest, unverified entries until under budget.
+
+        Returns counts for the report. Never raises.
+        """
+        pruned_age = pruned_cap = 0
+        try:
+            cutoff = time.time() - max_age_days * 86400.0
+            cur = self._conn.execute(
+                "DELETE FROM findings WHERE created_at < ? AND importance < ? "
+                "AND verified = 0 AND confidence != 'confirmed'",
+                (cutoff, min_importance),
+            )
+            pruned_age = cur.rowcount or 0
+            self._conn.commit()
+
+            total = self._conn.execute("SELECT COUNT(*) FROM findings").fetchone()[0]
+            if total > max_findings:
+                excess = total - max_findings
+                rows = self._conn.execute(
+                    "SELECT id FROM findings WHERE verified = 0 "
+                    "ORDER BY importance ASC, created_at ASC LIMIT ?",
+                    (excess,),
+                ).fetchall()
+                ids = [r["id"] for r in rows]
+                if ids:
+                    self._conn.execute(
+                        f"DELETE FROM findings WHERE id IN ({','.join('?' * len(ids))})",
+                        ids,
+                    )
+                    pruned_cap = len(ids)
+                    self._conn.commit()
+        except Exception:
+            pass
+        return {"pruned_by_age": pruned_age, "pruned_by_cap": pruned_cap}
 
     def recall_assets(self, limit: int = 200) -> list[dict]:
         return [dict(r) for r in self._conn.execute(
@@ -164,8 +271,11 @@ class KnowledgeStore:
         n_tech = self._conn.execute("SELECT COUNT(*) FROM techniques").fetchone()[0]
         verified = self._conn.execute(
             "SELECT COUNT(*) FROM findings WHERE verified = 1").fetchone()[0]
+        avg_imp = self._conn.execute(
+            "SELECT COALESCE(AVG(importance), 0) FROM findings").fetchone()[0]
         return {"assets": n_assets, "findings": n_findings,
-                "techniques": n_tech, "verified_findings": verified}
+                "techniques": n_tech, "verified_findings": verified,
+                "avg_importance": round(float(avg_imp), 2)}
 
     def close(self) -> None:
         try:

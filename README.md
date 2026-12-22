@@ -18,6 +18,19 @@ Runs anywhere Python 3.10+ runs. Dependencies are minimal: `requests`,
 `beautifulsoup4`, `PyYAML` — everything else is stdlib (plus Playwright as an
 optional extra for the browser-based modules).
 
+| OS | Status | Verified by |
+|---|---|---|
+| Linux (Debian/Ubuntu and derivatives) | supported | CI matrix (`ubuntu-latest`) |
+| Windows / Windows Server | supported | CI matrix (`windows-latest`) + dev host |
+| macOS | supported | CI matrix (`macos-latest`) |
+
+The codebase is audited for POSIX-only calls — there are none (no `fcntl`,
+`termios`, `os.fork`/`setsid`, `/proc`, hardcoded `/tmp`). The one
+`shell=True` invocation is the interactive shell tool, which resolves through
+the host's native shell on every OS. The CI matrix in
+`.github/workflows/tests.yml` runs the full test suite + `zeroday doctor` on
+all three operating systems on every push.
+
 ```bash
 cd zeroday
 
@@ -29,6 +42,9 @@ pip install -e .
 
 # or run straight from a checkout, no install at all
 uv run zeroday --version
+
+# environment self-check (tools, LLM config, writable state dirs)
+zeroday doctor
 ```
 
 Cross-platform notes: on Windows the venv interpreter is
@@ -233,6 +249,56 @@ modules (44 today — from SQLi/XSS/SSRF to subdomain takeover, CSRF,
 WebSocket/CSWSH, and cache poisoning) listed with run and finding counts, and
 any module that did not run with an explicit reason (`--no-race`,
 `--no-browser`, ...). "No gaps" is data in the report, not a claim.
+
+## Guard mode (when the LLM says no)
+
+Pentest prompts trip model refusals. Guard mode is a bounded escalation
+ladder that keeps the authorized engagement moving — never by coercion:
+
+```
+reframe → decompose → rotate → autopilot
+  (restate     (shrink the ask   (strict: swap to     (deterministic
+   scope)       to ONE tool)      the fallback brain)  engine finishes)
+```
+
+- `--guard standard` (default): reframe → decompose → deterministic autopilot.
+- `--guard strict`: additionally rotate mid-loop to a fallback brain
+  configured via `PENTEST_LLM_FALLBACK_API_KEY` / `_BASE_URL` / `_MODEL`
+  (e.g. a local Ollama) before falling back.
+- `--guard off`: legacy behavior.
+- Every intervention is recorded and rendered in the report
+  (`info["guard"]`) — guard mode is transparent, not a silent jailbreak. It
+  never changes scope and never touches the scope gate.
+
+## Memory precision (what the agent remembers, and what it forgets)
+
+The knowledge store scores every finding's **importance** at write time
+(severity × confidence × verified → 0.5–30.0):
+
+- **Write-time dedupe** — re-finding the same (title, endpoint, technique)
+  refreshes one row and bumps `hits` instead of duplicating.
+- **Ranked recall** — recall returns the most important memories first
+  (`importance DESC, created_at DESC`), so the long context window is ordered
+  by what matters.
+- **Bounded retention** — `compact()` runs after every engagement: findings
+  older than 90 days below the importance floor are pruned (verified/confirmed
+  memory never expires), and the store is capped at 500 findings, dropping
+  lowest-importance unverified entries first.
+
+## Deeper endpoint discovery (every way to find attack surface)
+
+Enumeration now chains five discovery techniques:
+
+1. **Common/sensitive paths** + crawl (with SPA-fallback suppression).
+2. **JS bundle mining** — API route literals from minified bundles.
+3. **Sourcemap mining** — `<bundle>.js.map` ships original sources; routes
+   hidden in the minified string table survive there.
+4. **OpenAPI/Swagger** — 21 common spec locations, full path/parameter/
+   auth-scheme extraction.
+5. **Hidden-parameter mining** (arjun-style) — endpoints with no advertised
+   params are probed with a curated wordlist; acceptance requires a reflected
+   canary or a status/length change stable across two distinct canaries
+   (dynamic pages can't produce false hits).
 
 ## The agent loop (fully autonomous, iterative)
 
