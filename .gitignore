@@ -9,3 +9,5 @@ reports/
 *.log
 *.transcript.jsonl
 .DS_Store
+.tools/
+.pentest-wordlist.txt

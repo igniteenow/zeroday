@@ -40,6 +40,14 @@ from .toolchain import collect as collect_toolchain
 from .waf import detect_waf
 
 
+def _is_ip(host: str) -> bool:
+    """True for a dotted-quad IPv4 (and rough IPv6) literal — not a domain."""
+    import re as _re
+    if _re.fullmatch(r"\d{1,3}(\.\d{1,3}){3}", host):
+        return True
+    return ":" in host
+
+
 class PentestAgent:
     def __init__(
         self,
@@ -119,7 +127,13 @@ class PentestAgent:
     # whole engagement in one fixed order.
 
     def recon_phase(self) -> list[Finding]:
-        """Recon, WAF/CDN detection, and the optional external toolchain."""
+        """Recon, WAF/CDN detection, optional toolchain, and OSINT sweep.
+
+        The OSINT sweep (subdomain enumeration, historical URLs, port scan)
+        runs against the target's hostname when it is a real domain — the
+        attack surface is the whole domain, not one host. It is skipped for
+        IP / localhost targets where subdomain enumeration is meaningless.
+        """
         self._phase("recon", "Recon & fingerprinting")
         rec_findings, info = recon(self.client)
         self.findings.extend(rec_findings)
@@ -131,7 +145,38 @@ class PentestAgent:
         if self.use_toolchain:
             self._phase("toolchain", "External toolchain (nmap/nuclei/ffuf/whatweb)")
             self._run_toolchain()
+
+        self._osint_sweep()
         return rec_findings
+
+    def _osint_sweep(self) -> None:
+        """Passive OSINT: subdomains, historical URLs, and a port scan.
+
+        Best-effort and bounded: any source that is down or blocked degrades to
+        empty results without failing the engagement.
+        """
+        host = urlsplit(self.target).hostname or ""
+        if not host or _is_ip(host):
+            return  # localhost / IP target — subdomain recon does not apply
+        try:
+            from .recon_tools import collect_urls, port_scan, subdomain_enum
+            self._phase("osint", f"OSINT sweep (subdomains, URLs, ports) for {host}")
+            subs = subdomain_enum(host)
+            self.info["subdomains"] = subs.get("subdomains", [])
+            self.info["subdomain_sources"] = subs.get("sources", {})
+            print(f"    [osint] subdomains: {subs.get('count', 0)} "
+                  f"(sources: {', '.join(subs.get('sources', {})) or 'none'})")
+            try:
+                urls = collect_urls(host)
+                self.info["historical_urls"] = urls.get("urls", [])
+                print(f"    [osint] historical URLs: {urls.get('count', 0)}")
+            except Exception:
+                pass
+            ports = port_scan(host)
+            self.info["open_ports"] = ports.get("open_ports", [])
+            print(f"    [osint] open ports: {ports.get('open_ports', [])}")
+        except Exception as e:
+            print(f"    [osint] skipped ({type(e).__name__})")
 
     def enumerate_phase(self) -> tuple[list[Finding], list[str], list[dict]]:
         """Endpoint enumeration + input-surface extraction + best-effort auth."""

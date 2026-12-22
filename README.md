@@ -71,14 +71,58 @@ Inside the shell you can drive the agent by hand (`/recon`, `/enumerate`,
 configured (see below) the model chooses each next tool call from what it has
 observed; without one it falls back to the deterministic autopilot.
 
-The agent's tools (also usable headless via the loop) are: `recon`, `enumerate`,
-`list_modules`, `attack`, `pivot`, `run_command` (arbitrary shell for
-nmap/nuclei/curl/…), `get_findings`, and `report`.
+The agent's tools (also usable headless via the loop) are: `recon`,
+`subdomain_enum`, `port_scan`, `collect_urls`, `dork`, `enumerate`,
+`list_modules`, `attack`, `pivot`, `send_request` (arbitrary method/headers/
+body), `create_tool` (write + run a Python script on the fly), `run_command`
+(arbitrary shell), `get_findings`, and `report`.
+
+### LLM refusal resilience
+
+The agent keeps working even when the LLM is uncooperative. Pentest work is
+sometimes met with a safety refusal or a stall; rather than silently stopping,
+the loop **detects** the refusal, **re-frames** the request with the authorised
+scope, and — if the model still refuses — **falls back to deterministic
+execution** so the authorised scan completes anyway. A transport/API failure
+mid-loop triggers the same fallback. The result report records whether a
+fallback occurred (`fell_back`, `refusals`).
+
+## Recon & OSINT (real recon, not just one host)
+
+The attack surface is a whole domain and its infrastructure, not a single URL.
+zeroday's recon layer reaches it with or without extra tooling:
+
+| Capability | Sources (native, zero install) | External tools (auto-detected, skipped if absent) |
+|---|---|---|
+| Subdomain enum | `crt.sh` cert-transparency, Wayback CDX | `subfinder`, `sublist3r`, `assetfinder`, `amass` |
+| Historical URLs | Wayback CDX | `gau`, `waybackurls`, `httpx` |
+| Port scan | native TCP connect scan | `naabu`, `masscan`, `nmap` |
+| GitHub dorking | — | `gh search code` (authenticated) |
+| Google dorking | — | `googler` / `ddgr` (or ready-to-open URLs) |
+
+The **native** paths mean subdomain discovery, historical-URL gathering, and
+port scanning work out of the box on Linux/macOS/Windows with only `requests`.
+Install the optional Go tools for faster/deeper coverage:
+
+```bash
+go install -v github.com/projectdiscovery/subfinder/v2/cmd/subfinder@latest
+go install -v github.com/projectdiscovery/naabu/v2/cmd/naabu@latest
+go install github.com/lc/gau/v2/cmd/gau@latest
+go install github.com/tomnomnom/waybackurls@latest
+go install -v github.com/projectdiscovery/httpx/cmd/httpx@latest
+pip install sublist3r          # sublist3r is Python
+```
+
+GitHub dorking needs `gh` (https://cli.github.com) logged in — the agent then
+runs `gh search code` for leaked keys, `.env` files, private keys, DB URLs, and
+the org's repo footprint.
 
 ## The agent loop (fully autonomous, iterative)
 
 1. **Recon** — response headers, tech fingerprint, TLS cert (subject/issuer/SANs),
-   `robots.txt` / `sitemap.xml` / `security.txt`.
+   `robots.txt` / `sitemap.xml` / `security.txt`, plus an **OSINT sweep**
+   (subdomains via crt.sh/Wayback/subfinder, historical URLs via gau/waybackurls,
+   open ports via naabu/masscan/nmap/native) when the target is a real domain.
 2. **WAF/CDN** — Cloudflare, AWS, Akamai, Imperva, Sucuri, F5, and proxy detection.
 3. **Toolchain** — auto-detects and runs `nmap`, `nuclei`, `ffuf`, `whatweb` when
    installed (gracefully skipped otherwise; the native scanners always run).

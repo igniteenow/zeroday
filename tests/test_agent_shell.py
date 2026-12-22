@@ -24,7 +24,8 @@ from zeroday.attack import OWASP_TOP10, AttackEngine, module_names
 # --------------------------------------------------------------------------- #
 
 EXPECTED_TOOLS = {
-    "recon", "enumerate", "list_modules", "attack",
+    "recon", "subdomain_enum", "port_scan", "collect_urls", "dork",
+    "send_request", "create_tool", "enumerate", "list_modules", "attack",
     "pivot", "run_command", "get_findings", "report",
 }
 
