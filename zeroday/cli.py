@@ -84,6 +84,13 @@ def build_parser() -> argparse.ArgumentParser:
                    help="Guard mode for LLM refusals: standard=reframe+decompose+autopilot, "
                         "strict=also rotate to PENTEST_LLM_FALLBACK_* model, off=legacy "
                         "2-strike fallback. Default standard (or PENTEST_GUARD).")
+    p.add_argument("--watch", action="store_true",
+                   help="Run the 24/7 autonomous watch daemon: full engagement every "
+                        "--interval, diffed against the previous cycle. `watch` alias.")
+    p.add_argument("--interval", default="1h",
+                   help="Watch cycle interval: 30m, 1h, 24h, daily, or seconds (default 1h).")
+    p.add_argument("--cycles", type=int, default=None,
+                   help="Stop the watch daemon after N cycles (default: run forever).")
 
     skills = p.add_argument_group("Skills (self-improvement)")
     skills.add_argument("--skills-dir", metavar="DIR",
@@ -218,6 +225,9 @@ def main(argv: list[str] | None = None) -> int:
     if argv and argv[0] == "doctor":
         from .doctor import main as doctor_main
         return doctor_main(argv[1:])
+    # `zeroday watch <target> ...` runs the 24/7 autonomous watch daemon.
+    if argv and argv[0] == "watch":
+        argv = ["--watch"] + argv[1:]
 
     args = build_parser().parse_args(argv)
 
@@ -259,8 +269,7 @@ def main(argv: list[str] | None = None) -> int:
         else:
             print(f"[*] loaded skill: {s.name}")
 
-    agent = PentestAgent(
-        args.target,
+    agent_kwargs = dict(
         rate_limit=args.rate,
         timeout=args.timeout,
         verify_tls=args.verify_tls,
@@ -278,6 +287,22 @@ def main(argv: list[str] | None = None) -> int:
         auto_skill=not args.no_auto_skill,
         verify_findings=args.verify_findings,
     )
+
+    if args.watch:
+        from .daemon import WatchDaemon, parse_interval
+        try:
+            interval = parse_interval(args.interval)
+        except ValueError:
+            build_parser().error(f"invalid --interval {args.interval!r} (try 30m, 1h, 24h)")
+        daemon = WatchDaemon(args.target, interval_s=interval, **agent_kwargs)
+        print(f"[*] 24/7 watch: {args.target} every {args.interval} "
+              f"({'forever' if args.cycles is None else f'{args.cycles} cycle(s)'}). Ctrl-C stops.")
+        summary = daemon.run_forever(max_cycles=args.cycles)
+        print(f"[*] watch ended ({summary['stopped_by']}): "
+              f"{len(summary['cycles'])} cycle(s) completed")
+        return 0
+
+    agent = PentestAgent(args.target, **agent_kwargs)
 
     if args.interactive:
         from .agent_shell import AgentShell

@@ -300,6 +300,28 @@ Enumeration now chains five discovery techniques:
    canary or a status/length change stable across two distinct canaries
    (dynamic pages can't produce false hits).
 
+## 24/7 watch (the standing agent)
+
+`zeroday watch <target> --interval 30m` turns zeroday into a standing agent
+that never sleeps: it runs the full engagement on a schedule, forever, and
+**diffs every cycle against the previous one** — answering the question a
+one-shot scan cannot: *what changed?*
+
+```bash
+zeroday watch https://app.example.com --interval 30m          # forever
+zeroday watch https://app.example.com --interval 1h --cycles 4  # 4 cycles
+```
+
+- **New findings** — a deploy introduced a regression or a new endpoint went
+  live with a vulnerability.
+- **Resolved findings** — a fix shipped and the finding no longer reproduces.
+- **Surface drift** — endpoints added/removed between cycles.
+
+State is durable (`~/.zeroday/watch/<target>/state.json`) so a restart
+resumes diffing from the last completed cycle; a crashed cycle never kills
+the daemon — the error is recorded and the next cycle runs on schedule. Pure
+stdlib, any OS, no cron or service manager required.
+
 ## The agent loop (fully autonomous, iterative)
 
 1. **Recon** — response headers, tech fingerprint, TLS cert (subject/issuer/SANs),

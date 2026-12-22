@@ -1,0 +1,182 @@
+"""24/7 autonomous watch mode: zeroday as a standing agent, not a one-shot.
+
+``zeroday watch <target> --interval 30m`` runs the full engagement pipeline
+on a schedule, forever, and diffs every cycle against the previous one. The
+daemon answers the question a one-shot scan cannot: *what changed?*
+
+* **New findings** — a vulnerability that appeared since the last cycle
+  (a deploy introduced a regression, a new endpoint went live).
+* **Resolved findings** — a finding from the last cycle that no longer
+  reproduces (a fix shipped).
+* **Surface drift** — endpoints added/removed between cycles.
+
+State is durable (``~/.zeroday/watch/<slug>/state.json``) so a daemon restart
+resumes diffing from the last completed cycle. A crashed cycle never kills
+the daemon — the error is recorded and the next cycle runs on schedule.
+Everything is stdlib: no cron, no service manager, any OS.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import signal
+import time
+from pathlib import Path
+
+from .agent import PentestAgent
+
+_INTERVAL_UNITS = {"s": 1, "m": 60, "h": 3600, "d": 86400}
+
+
+def parse_interval(text: str) -> float:
+    """Parse '30m' / '1h' / '24h' / '90' into seconds. Raises ValueError."""
+    t = str(text).strip().lower()
+    if t == "daily":
+        return 86400.0
+    if t[-1:] in _INTERVAL_UNITS:
+        return float(t[:-1]) * _INTERVAL_UNITS[t[-1]]
+    return float(t)
+
+
+def _slug(target: str) -> str:
+    return hashlib.sha256(target.encode()).hexdigest()[:16]
+
+
+def _signature(findings: list) -> dict[str, str]:
+    """Reduce findings to a {key: severity} map for diffing."""
+    out: dict[str, str] = {}
+    for f in findings:
+        key = f"{f.title} :: {f.endpoint}"
+        # Keep the stronger severity when deduping.
+        if key not in out or f.severity in ("critical", "high"):
+            out[key] = f.severity
+    return out
+
+
+def diff_cycles(prev_findings: dict[str, str], cur_findings: dict[str, str],
+                prev_endpoints: list[str], cur_endpoints: list[str]) -> dict:
+    """Diff two cycles: what appeared, what resolved, what drifted."""
+    new = [{"finding": k, "severity": v}
+           for k, v in sorted(cur_findings.items()) if k not in prev_findings]
+    resolved = [{"finding": k, "severity": v}
+                for k, v in sorted(prev_findings.items()) if k not in cur_findings]
+    pe, ce = set(prev_endpoints), set(cur_endpoints)
+    return {
+        "new_findings": new,
+        "resolved_findings": resolved,
+        "endpoints_added": sorted(ce - pe),
+        "endpoints_removed": sorted(pe - ce),
+        "counts": {
+            "new": len(new), "resolved": len(resolved),
+            "unchanged": len(set(cur_findings) & set(prev_findings)),
+        },
+    }
+
+
+class WatchDaemon:
+    """Runs an engagement every ``interval_s`` seconds, forever, and diffs."""
+
+    def __init__(self, target: str, interval_s: float = 3600.0,
+                 state_dir: str | None = None, **agent_kwargs) -> None:
+        self.target = target
+        self.interval_s = interval_s
+        self.agent_kwargs = agent_kwargs
+        root = Path(state_dir) if state_dir else (Path.home() / ".zeroday" / "watch")
+        self.state_dir = root / _slug(target)
+        self.state_dir.mkdir(parents=True, exist_ok=True)
+        self.state_path = self.state_dir / "state.json"
+        self._stop = False
+        self.cycles_completed = 0
+
+    # ------------------------------------------------------------------ state
+
+    def _load_state(self) -> dict:
+        try:
+            return json.loads(self.state_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return {"cycles": 0, "findings": {}, "endpoints": [], "last_run": None}
+
+    def _save_state(self, state: dict) -> None:
+        tmp = self.state_path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(state, indent=2), encoding="utf-8")
+        os.replace(tmp, self.state_path)  # atomic on POSIX + Windows
+
+    # ------------------------------------------------------------------- loop
+
+    def request_stop(self, *_args) -> None:
+        self._stop = True
+
+    def run_cycle(self) -> dict:
+        """One full engagement + diff. Never raises: errors become records."""
+        state = self._load_state()
+        cycle = state["cycles"] + 1
+        started = time.time()
+        try:
+            agent = PentestAgent(self.target, **self.agent_kwargs)
+            result = agent.run()
+            cur_sig = _signature(result["findings"])
+            cur_endpoints = list(result["info"].get("endpoints") or [])
+            diff = diff_cycles(state["findings"], cur_sig,
+                               state["endpoints"], cur_endpoints)
+            state.update({
+                "cycles": cycle,
+                "findings": cur_sig,
+                "endpoints": cur_endpoints,
+                "last_run": time.time(),
+                "last_diff": diff,
+                "last_paths": result.get("paths", {}),
+            })
+            self._save_state(state)
+            self.cycles_completed = cycle
+            return {
+                "cycle": cycle, "ok": True,
+                "duration_s": round(time.time() - started, 1),
+                "findings": len(cur_sig), "diff": diff,
+                "paths": result.get("paths", {}),
+            }
+        except Exception as e:  # a crashed cycle must never kill the daemon
+            err = {"cycle": cycle, "ok": False,
+                   "error": f"{type(e).__name__}: {e}"}
+            state["cycles"] = cycle
+            state["last_error"] = err
+            state["last_run"] = time.time()
+            self._save_state(state)
+            return err
+
+    def run_forever(self, max_cycles: int | None = None,
+                    on_cycle=None) -> dict:
+        """The 24/7 loop. Sleeps between cycles; stops on request_stop() or
+        max_cycles. Returns a summary of the whole watch."""
+        signal.signal(signal.SIGINT, self.request_stop)
+        try:
+            signal.signal(signal.SIGTERM, self.request_stop)
+        except (ValueError, AttributeError, OSError):
+            pass  # some platforms/contexts can't set SIGTERM
+        summary = {"cycles": [], "stopped_by": "max_cycles"}
+        while not self._stop:
+            if max_cycles is not None and len(summary["cycles"]) >= max_cycles:
+                break
+            outcome = self.run_cycle()
+            summary["cycles"].append(outcome)
+            if on_cycle:
+                on_cycle(outcome)
+            if outcome.get("ok"):
+                d = outcome["diff"]["counts"]
+                print(f"[watch] cycle {outcome['cycle']}: "
+                      f"{outcome['findings']} findings "
+                      f"(+{d['new']} new, -{d['resolved']} resolved) "
+                      f"in {outcome['duration_s']}s")
+            else:
+                print(f"[watch] cycle {outcome['cycle']} FAILED: "
+                      f"{outcome.get('error')} — next cycle on schedule")
+            if max_cycles is not None and len(summary["cycles"]) >= max_cycles:
+                break
+            # Sleep in small slices so SIGINT stops us promptly.
+            deadline = time.time() + self.interval_s
+            while time.time() < deadline and not self._stop:
+                time.sleep(min(1.0, deadline - time.time()))
+        if self._stop:
+            summary["stopped_by"] = "signal"
+        return summary
