@@ -28,7 +28,7 @@ The codebase is audited for POSIX-only calls — there are none (no `fcntl`,
 `termios`, `os.fork`/`setsid`, `/proc`, hardcoded `/tmp`). The one
 `shell=True` invocation is the interactive shell tool, which resolves through
 the host's native shell on every OS. The CI matrix in
-`.github/workflows/tests.yml` runs the full test suite + `zeroday doctor` on
+`docs/ci/tests.yml` (template — move to `.github/workflows/` once the token has `workflow` scope) runs the full test suite + `zeroday doctor` on
 all three operating systems on every push.
 
 ```bash
