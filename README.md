@@ -117,6 +117,46 @@ GitHub dorking needs `gh` (https://cli.github.com) logged in — the agent then
 runs `gh search code` for leaked keys, `.env` files, private keys, DB URLs, and
 the org's repo footprint.
 
+## Self-improving skills (auto + user-provided)
+
+zeroday learns. Skills are plain Markdown files with YAML frontmatter, stored
+under `~/.zeroday/skills/` (plus `zeroday/skills/` for bundled seeds). Two ways
+they come into existence:
+
+* **User-provided** — drop a `.md` skill into the directory, or point
+  `--skills-dir` at your own folder. They load automatically.
+* **Auto-created** — after an engagement, the agent reviews its top confirmed
+  finding and writes a reusable skill for that technique (LLM-drafted when a
+  key is configured, else a deterministic template). Auto-skills are marked
+  `created_by: agent`.
+
+```bash
+zeroday --list-skills                       # see what's in the library
+zeroday --skill jwt-attacks <target>        # force-load a skill by name
+zeroday --no-auto-skill <target>            # disable auto-creation
+zeroday --skills-dir ./my-skills <target>   # add your own skills dir
+```
+
+Before an engagement the agent scores every skill against the goal + target and
+injects the top matches into its context, so accumulated experience is *used*,
+not just stored. A lightweight curator tracks usage and flags stale skills
+(never deletes).
+
+## Durable knowledge store (cross-run memory)
+
+Every engagement records its **assets** (hosts, subdomains, endpoints), its
+**findings** (with technique + evidence + PoC), and its **techniques** into a
+local SQLite store at `~/.zeroday/knowledge.db`. A later run against the same
+domain can `recall` prior findings instead of starting cold — zeroday's answer
+to ARTEX's dual-graph architecture, self-contained (stdlib, no Postgres).
+
+## Reproduce-before-report
+
+With `--verify-findings`, zeroday re-issues each *confirmed* finding before
+writing the report and downgrades any that no longer demonstrate their effect
+to `suspected` (tagged `failed-recheck`). A finding is only worth reporting if
+it reproduces a second time.
+
 ## The agent loop (fully autonomous, iterative)
 
 1. **Recon** — response headers, tech fingerprint, TLS cert (subject/issuer/SANs),

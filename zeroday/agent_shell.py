@@ -32,6 +32,7 @@ from .attack import OWASP_TOP10, get_module, module_names
 from .dorking import dork as run_dorks
 from .llm import LLM
 from .recon_tools import collect_urls, port_scan, subdomain_enum
+from .skills import Skill, draft_skill_from_finding
 
 # How many model round-trips the ReAct loop may take before it must stop.
 DEFAULT_MAX_ITERATIONS = 30
@@ -189,6 +190,49 @@ def build_tool_schemas() -> list[dict]:
                 },
             },
             ["name", "code"],
+        ),
+        _schema(
+            "list_skills",
+            "List the skills in the library (name + description). Skills are "
+            "reusable procedures — both bundled and ones learned from past runs. "
+            "Use before load_skill to find the right procedure.",
+            {},
+        ),
+        _schema(
+            "load_skill",
+            "Load a skill's full procedure into context by name (see list_skills). "
+            "This is how the agent consults its accumulated experience for a "
+            "specific vulnerability class before attacking it.",
+            {
+                "name": {"type": "string", "description": "Skill name to load."},
+            },
+            ["name"],
+        ),
+        _schema(
+            "create_skill",
+            "Create a new reusable skill from a technique (a procedure you want to "
+            "remember for future runs). Saved as a markdown file on disk.",
+            {
+                "name": {"type": "string", "description": "Skill slug (lowercase, hyphens)."},
+                "description": {"type": "string", "description": "One-sentence description."},
+                "body": {"type": "string", "description": "Markdown procedure body."},
+                "tags": {"type": "array", "items": {"type": "string"}, "description": "2-4 lowercase tags."},
+            },
+            ["name", "description", "body"],
+        ),
+        _schema(
+            "recall",
+            "Recall prior engagements from the durable knowledge store: past "
+            "findings, assets, and techniques for this target (or any target). "
+            "Cross-run memory — use before recon so you don't start cold.",
+            {
+                "query": {"type": "string", "description": "Endpoint/technique/target substring to recall (optional)."},
+                "kind": {
+                    "type": "string",
+                    "enum": ["findings", "assets", "techniques", "stats"],
+                    "description": "What to recall (default findings).",
+                },
+            },
         ),
         _schema(
             "enumerate",
@@ -420,6 +464,61 @@ class ToolExecutor:
         except Exception as e:
             return {"tool": script_path, "exit": -1, "error": f"{type(e).__name__}: {e}"}
 
+    # ------------------------------------------------------ skills + memory
+
+    def _tool_list_skills(self, args: dict) -> dict:
+        return {
+            "skills": [
+                {"name": s.name, "description": s.description, "created_by": s.created_by,
+                 "category": s.category, "tags": s.tags}
+                for s in self.agent.skills.list()
+            ],
+            "count": len(self.agent.skills.names()),
+        }
+
+    def _tool_load_skill(self, args: dict) -> dict:
+        name = str(args.get("name") or "").strip()
+        s = self.agent.skills.get(name)
+        if s is None:
+            return {"error": f"no skill named {name!r}", "available": self.agent.skills.names()}
+        self.agent.skills.record_use(name)
+        return {"name": s.name, "description": s.description, "body": s.body}
+
+    def _tool_create_skill(self, args: dict) -> dict:
+        name = str(args.get("name") or "").strip()
+        desc = str(args.get("description") or "").strip()
+        body = str(args.get("body") or "").strip()
+        if not name or not desc or not body:
+            return {"error": "create_skill requires name, description, and body"}
+        skill = Skill(
+            name=re.sub(r"[^a-z0-9-]+", "-", name.lower()).strip("-")[:64] or "technique",
+            description=desc[:120],
+            body=body,
+            tags=[str(t) for t in (args.get("tags") or [])],
+            created_by="agent",
+        )
+        path = self.agent.skills.save(skill)
+        self.agent.info.setdefault("created_skills", []).append(skill.name)
+        return {"name": skill.name, "path": path}
+
+    def _tool_recall(self, args: dict) -> dict:
+        kind = args.get("kind") or "findings"
+        query = str(args.get("query") or "").strip() or None
+        k = self.agent.knowledge
+        if kind == "stats":
+            return k.stats()
+        if kind == "assets":
+            return {"assets": k.recall_assets(limit=100)}
+        if kind == "techniques":
+            return {"techniques": k.techniques()}
+        rows = k.recall_findings(target=None, query=query, limit=50)
+        return {"count": len(rows), "findings": [
+            {"title": r["title"], "severity": r["severity"], "endpoint": r["endpoint"],
+             "technique": r["technique"], "verified": bool(r["verified"]),
+             "target": r["target"]}
+            for r in rows
+        ]}
+
     def _tool_enumerate(self, args: dict) -> dict:
         depth = int(args.get("depth") or self.agent.max_depth)
         if self._enum_done:
@@ -581,6 +680,16 @@ class AgentLoop:
         schemas = build_tool_schemas()
         tool_names = ", ".join(s["function"]["name"] for s in schemas)
         system = SYSTEM_PROMPT.format(tool_names=tool_names)
+        # Auto-load the skills most relevant to this goal + target so the agent
+        # actually consults its accumulated experience (not just stores it).
+        relevant = self.agent.skills.search(f"{goal} {self.agent.target}", top_n=3)
+        if relevant:
+            skill_block = "\n\n## Relevant skills (consult these procedures)\n\n" + "\n\n---\n\n".join(
+                f"### {s.name}\n{s.body}" for s in relevant
+            )
+            system += skill_block
+            for s in relevant:
+                self.agent.skills.record_use(s.name)
         messages: list[dict] = [
             {"role": "system", "content": system},
             {"role": "user", "content": goal},
@@ -720,6 +829,9 @@ zeroday pentest agent — interactive session.
   /enumerate        crawl + input-surface + self-register/login
   /attack <a> [b]   run specific attack module(s) now (names from /modules)
   /findings         show findings so far (severity, title, endpoint)
+  /skills           list the skill library (bundled + learned)
+  /skill <name>     load a skill's procedure into view
+  /recall [q]       recall prior findings/assets/techniques from the knowledge store
   /report           write JSON/MD/HTML reports + transcript
   /help             show this help
   /exit | /quit     leave the session
@@ -784,6 +896,21 @@ class AgentShell:
                     print(self.executor._tool_enumerate({}))
                 elif cmd == "/findings":
                     self._print_findings()
+                elif cmd == "/skills":
+                    for s in self.agent.skills.list():
+                        print(f"  {s.name:<32} [{s.created_by}] {s.description}")
+                elif cmd == "/skill":
+                    if not rest:
+                        print("usage: /skill <name>  (names from /skills)")
+                    else:
+                        s = self.agent.skills.get(rest.strip())
+                        if s is None:
+                            print(f"no skill named {rest.strip()!r}")
+                        else:
+                            print(f"\n### {s.name} — {s.description}\n{s.body}")
+                elif cmd == "/recall":
+                    print(json.dumps(self.executor._tool_recall(
+                        {"query": rest} if rest else {}), indent=2, default=str))
                 elif cmd == "/report":
                     print(json.dumps(self.executor._tool_report({}), indent=2, default=str))
                 elif cmd == "/run":

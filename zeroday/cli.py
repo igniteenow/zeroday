@@ -41,7 +41,8 @@ def build_parser() -> argparse.ArgumentParser:
                     "Web apps (OWASP Top 10 + logic bugs + smuggling + race conditions) "
                     "and AI agents / frontier models.",
     )
-    p.add_argument("target", type=_validate_target, help="Target URL (web app, or AI endpoint base URL with --ai).")
+    p.add_argument("target", nargs="?", type=_validate_target,
+                   help="Target URL (web app, or AI endpoint base URL with --ai). Optional with --list-skills.")
     p.add_argument("--depth", type=int, default=1, help="Crawl depth for endpoint discovery (default 1).")
     p.add_argument("--rate", type=float, default=0.15, help="Seconds between requests (default 0.15).")
     p.add_argument("--timeout", type=float, default=10.0, help="Per-request timeout (default 10s).")
@@ -73,6 +74,18 @@ def build_parser() -> argparse.ArgumentParser:
                    help="Start the interactive agent shell (REPL + ReAct loop) instead of the one-shot scan.")
     p.add_argument("--goal", metavar="TEXT",
                    help="With --interactive: an initial objective the agent pursues on startup.")
+
+    skills = p.add_argument_group("Skills (self-improvement)")
+    skills.add_argument("--skills-dir", metavar="DIR",
+                        help="Additional directory of user-provided skills (markdown files).")
+    skills.add_argument("--skill", metavar="NAME", action="append", default=[],
+                        help="Force-load a skill by name into the agent's context (repeatable).")
+    skills.add_argument("--no-auto-skill", action="store_true",
+                        help="Disable auto-creating a skill from the top confirmed finding.")
+    skills.add_argument("--list-skills", action="store_true",
+                        help="List the available skills and exit.")
+    skills.add_argument("--verify-findings", action="store_true",
+                        help="Re-issue confirmed findings before reporting and downgrade any that fail to reproduce.")
     p.add_argument("--version", action="version", version="zeroday")
     return p
 
@@ -157,6 +170,20 @@ def main(argv: list[str] | None = None) -> int:
         argv = ["--interactive"] + argv[1:]
 
     args = build_parser().parse_args(argv)
+
+    # Skills: build the library early so `--list-skills` and `--skill` work.
+    from .skills import SkillLibrary
+    skills = SkillLibrary(skills_dirs=[args.skills_dir] if args.skills_dir else None)
+
+    if args.list_skills:
+        print(f"[*] {len(skills.names())} skill(s) available:")
+        for s in skills.list():
+            print(f"  {s.name:<32} [{s.created_by}] {s.description}")
+        return 0
+
+    if not args.target:
+        build_parser().error("a target URL is required (or use --list-skills)")
+
     print(f"[*] Target: {args.target}")
     print("[*] Authorized targets only. Every finding records its request/response.")
 
@@ -169,6 +196,13 @@ def main(argv: list[str] | None = None) -> int:
     if args.llm_enable and not llm.enabled:
         print("[!] --llm requested but no PENTEST_LLM_API_KEY / OPENAI_API_KEY is set; "
               "falling back to deterministic mode.")
+
+    for name in args.skill:
+        s = skills.get(name)
+        if s is None:
+            print(f"[!] no skill named {name!r} (run --list-skills)")
+        else:
+            print(f"[*] loaded skill: {s.name}")
 
     agent = PentestAgent(
         args.target,
@@ -185,6 +219,9 @@ def main(argv: list[str] | None = None) -> int:
         enable_race=not args.no_race,
         enable_browser=not args.no_browser,
         max_waves=args.waves,
+        skills_dir=args.skills_dir,
+        auto_skill=not args.no_auto_skill,
+        verify_findings=args.verify_findings,
     )
 
     if args.interactive:

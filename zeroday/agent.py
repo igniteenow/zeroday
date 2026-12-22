@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 from dataclasses import asdict
 from datetime import datetime, timezone
 from urllib.parse import urlsplit
@@ -31,11 +32,13 @@ from .engine import DecisionEngine, ReasoningEngine
 from .enumeration import COMMON_PATHS, enumerate_endpoints
 from .findings import Finding, build_poc, sort_findings
 from .http_client import HttpClient
+from .knowledge import KnowledgeStore, normalize_endpoint
 from .llm import LLM
 from .raw_http import RawHTTP
 from .recon import recon
 from .report import to_html, to_json, to_markdown
 from .session import Session
+from .skills import SkillLibrary
 from .toolchain import collect as collect_toolchain
 from .waf import detect_waf
 
@@ -46,6 +49,34 @@ def _is_ip(host: str) -> bool:
     if _re.fullmatch(r"\d{1,3}(\.\d{1,3}){3}", host):
         return True
     return ":" in host
+
+
+def _signature(body: str) -> str:
+    """A stable, distinctive substring from an evidence body, used to re-match."""
+    b = (body or "").strip()
+    if not b:
+        return ""
+    runs = re.findall(r"[A-Za-z0-9_/\.\-]{8,}", b)
+    if runs:
+        return max(runs, key=len)[:40]
+    return b[:40]
+
+
+def _reproduced(ev, new_status, new_body) -> bool:
+    """True when a re-issued request still demonstrates the finding.
+
+    Strict on purpose: an exact status match, or the captured evidence's
+    signature substring still present in the new response. No "same status
+    class" leniency — that would let a generic SPA 200 pass a dead finding.
+    """
+    if new_status is None:
+        return False
+    if ev.status is not None and new_status == ev.status:
+        return True
+    sig = _signature(getattr(ev, "response_body", "") or "")
+    if sig and sig in (new_body or ""):
+        return True
+    return False
 
 
 class PentestAgent:
@@ -66,6 +97,11 @@ class PentestAgent:
         enable_race: bool = True,
         enable_browser: bool = True,
         max_waves: int = 2,
+        skills_dir: str | None = None,
+        skill_state_dir: str | None = None,
+        knowledge_db: str | None = None,
+        auto_skill: bool = True,
+        verify_findings: bool = False,
     ) -> None:
         self.target = target
         self.client = HttpClient(target, rate_limit=rate_limit, timeout=timeout, verify_tls=verify_tls)
@@ -80,9 +116,17 @@ class PentestAgent:
         self.enable_race = enable_race
         self.enable_browser = enable_browser
         self.max_waves = max_waves
+        self.auto_skill = auto_skill
+        self.verify_findings = verify_findings
         self.browser: Browser | None = Browser(target) if enable_browser else None
         self.session: Session | None = None
         self.findings: list[Finding] = []
+        # Self-improvement: a durable skill library + a cross-run knowledge store.
+        self.skills = SkillLibrary(
+            skills_dirs=[skills_dir] if skills_dir else None,
+            state_dir=skill_state_dir,
+        )
+        self.knowledge = KnowledgeStore(db_path=knowledge_db)
         self.info: dict = {
             "tech": [],
             "headers": {},
@@ -367,6 +411,16 @@ class PentestAgent:
         for f in self.findings:
             if not f.poc:
                 f.poc = build_poc(f.evidence, f.endpoint)
+
+        # Reproduce-before-report: re-issue confirmed findings and downgrade any
+        # that no longer demonstrate their effect (opt-in, bounded).
+        if self.verify_findings:
+            self.info["verification"] = self._verify_findings()
+
+        # Persist to the durable knowledge store (cross-run memory) and, when
+        # enabled, auto-create skills from the most valuable new techniques.
+        self._learn()
+
         os.makedirs(self.out_dir, exist_ok=True)
         stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
         base = os.path.join(self.out_dir, f"zeroday-{stamp}")
@@ -385,6 +439,117 @@ class PentestAgent:
                 f.write(json.dumps(asdict(rec), default=str) + "\n")
         paths["transcript"] = base + ".transcript.jsonl"
         return {"findings": self.findings, "info": self.info, "paths": paths}
+
+    def _learn(self) -> None:
+        """Persist findings/assets to the knowledge store and auto-create skills.
+
+        Cross-run memory (the ARTEX dual-graph analog): every finding is stored
+        with its technique + evidence so a later run can recall it, and — when
+        ``auto_skill`` is on — the highest-value *new* technique becomes a
+        reusable skill. Never raises: learning failure must not fail the report.
+        """
+        try:
+            host = urlsplit(self.target).hostname or ""
+            self.knowledge.record_asset("host", host)
+            self.knowledge.record_asset("endpoint", normalize_endpoint(self.target))
+            for ep in (self.info.get("endpoints") or [])[:200]:
+                self.knowledge.record_asset("endpoint", ep)
+            for sub in (self.info.get("subdomains") or [])[:200]:
+                self.knowledge.record_asset("domain", sub)
+            for f in self.findings:
+                technique = (f.category or "unknown").replace(" ", "-")
+                self.knowledge.record_technique(technique, description=f.title,
+                                                tags=f.tags or [])
+                self.knowledge.record_finding(
+                    f, technique=technique,
+                    verified=(f.confidence == "confirmed"),
+                    target=self.target,
+                )
+        except Exception:
+            pass
+
+        if not self.auto_skill:
+            return
+        try:
+            self._auto_create_skill()
+        except Exception:
+            pass
+
+    def _auto_create_skill(self) -> str | None:
+        """Draft + save a skill from the top confirmed finding, if genuinely new.
+
+        Returns the saved skill path, or ``None`` when nothing new was worth
+        capturing (no confirmed findings, or the technique is already a skill).
+        """
+        from .skills import draft_skill_from_finding
+
+        candidates = [f for f in self.findings
+                      if f.confidence == "confirmed" and f.severity in ("critical", "high", "medium")]
+        if not candidates:
+            return None
+        # Pick the highest-severity finding with a usable PoC.
+        order = {"critical": 0, "high": 1, "medium": 2}
+        f = sorted(candidates, key=lambda x: order.get(x.severity, 9))[0]
+
+        skill = draft_skill_from_finding(
+            self.llm,
+            title=f.title,
+            severity=f.severity,
+            endpoint=f.endpoint,
+            description=f.description,
+            remediation=f.remediation,
+            poc=f.poc or "",
+            tags=f.tags or [],
+        )
+        if skill is None:
+            return None
+        # Don't clobber an existing skill, and don't re-create a near-duplicate.
+        if skill.name in self.skills.names():
+            return None
+        for existing in self.skills.list():
+            if existing.relevance(skill.description) > 0.7 and existing.created_by == "agent":
+                return None
+        path = self.skills.save(skill)
+        self.info["created_skill"] = {"name": skill.name, "path": path,
+                                      "from_finding": f.title}
+        print(f"    [learn] auto-created skill: {skill.name} -> {path}")
+        return path
+
+    def _verify_findings(self, max_checks: int = 25) -> dict:
+        """Re-issue confirmed findings and downgrade any that fail to reproduce.
+
+        The evidence discipline made operational: a finding is only worth
+        reporting if the same request still demonstrates the same effect a
+        second time. Non-reproducing findings are downgraded to ``suspected``
+        and tagged ``failed-recheck`` — never silently deleted.
+        """
+        import requests as _requests
+
+        confirmed = [f for f in self.findings if f.confidence == "confirmed"]
+        checked = 0
+        downgraded = 0
+        for f in confirmed[:max_checks]:
+            ev = f.evidence
+            if ev is None or not ev.url or not ev.method or ev.method == "INTERNAL":
+                continue
+            try:
+                r = _requests.request(
+                    ev.method, ev.url,
+                    headers=ev.request_headers or None,
+                    data=ev.request_body,
+                    timeout=min(self.client.timeout, 8.0),
+                    verify=self.client.verify_tls,
+                    allow_redirects=False,
+                )
+                ok = _reproduced(ev, r.status_code, r.text)
+            except Exception:
+                ok = False
+            checked += 1
+            if not ok:
+                f.confidence = "suspected"
+                f.tags.append("failed-recheck")
+                downgraded += 1
+        return {"checked": checked, "downgraded": downgraded}
 
     @staticmethod
     def _dedupe(findings: list[Finding]) -> list[Finding]:
