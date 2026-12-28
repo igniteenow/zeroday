@@ -164,7 +164,7 @@ class BusinessLogic(AttackModule):
                                   response_headers=dict(r.headers),
                                   response_body=f"request: {json.dumps(body)}\nbasket: {btxt[:300]}"),
                 confidence="confirmed" if negative else "suspected",
-                tags=["business-logic", "negative-total"],
+                tags=["business-logic", "negative-total", "single-use"],
             ))
             if negative:
                 break  # one solid proof per class
@@ -200,7 +200,7 @@ class BusinessLogic(AttackModule):
                     evidence=Evidence(method="PUT", url=target, status=r.status_code,
                                       response_headers=dict(r.headers),
                                       response_body=f"forged from plaintext: {plain}\n{body[:300]}"),
-                    tags=["business-logic", "forged-coupon", "crypto"],
+                    tags=["business-logic", "forged-coupon", "crypto", "single-use"],
                 ))
                 return findings  # one proof is enough
         return findings
@@ -216,8 +216,10 @@ class BusinessLogic(AttackModule):
         body = {"message": canary, "author": foreign_author}
         # Juice Shop v17+ creates reviews with PUT; older versions use POST.
         r = ctx.client.put(url, json=body, headers=headers)
+        verb = "PUT"
         if r is None or r.status_code not in (200, 201):
             r = ctx.client.post(url, json=body, headers=headers)
+            verb = "POST"
         if r is None or r.status_code not in (200, 201):
             return findings
         # Confirm: the foreign-authored review is publicly visible.
@@ -240,11 +242,11 @@ class BusinessLogic(AttackModule):
                     "verified from the public list."
                 ),
                 remediation="Derive review authorship from the authenticated session, never from the request body.",
-                evidence=Evidence(method="POST", url=url, status=r.status_code,
+                evidence=Evidence(method=verb, url=url, status=r.status_code,
                                   response_headers=dict(r.headers),
                                   response_body=f"posted author={foreign_author} message={canary}\nlist: {text[:300]}"),
                 confidence="confirmed" if forged_visible else "suspected",
-                tags=["business-logic", "forged-review"],
+                tags=["business-logic", "forged-review", "single-use"],
             ))
         return findings
 
@@ -273,7 +275,7 @@ class BusinessLogic(AttackModule):
                 evidence=Evidence(method="POST", url=url, status=r.status_code,
                                   response_headers=dict(r.headers),
                                   response_body=f"request: {json.dumps(body)}\n{text[:300]}"),
-                tags=["business-logic", "deluxe-fraud"],
+                tags=["business-logic", "deluxe-fraud", "single-use"],
             ))
         return findings
 
@@ -368,7 +370,7 @@ class BusinessLogic(AttackModule):
                               response_headers=dict(r.headers),
                               response_body=f"request: {raw}\nvictim basket: {text[:300]}"),
             confidence="confirmed" if landed else "suspected",
-            tags=["business-logic", "basket-manipulation", "parser-differential"],
+            tags=["business-logic", "basket-manipulation", "parser-differential", "single-use"],
         ))
         return findings
 
