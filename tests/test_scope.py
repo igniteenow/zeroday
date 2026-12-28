@@ -153,6 +153,59 @@ def test_check_command_in_scope():
 
 
 # ---------------------------------------------------------------------- #
+# obfuscated host forms (verb-gated so prose numbers are never flagged)
+# ---------------------------------------------------------------------- #
+
+def test_check_command_catches_integer_ip():
+    scope = Scope.from_target("https://example.com")
+    ok, offenders = scope.check_command("curl 2852039166")
+    assert not ok
+    assert "169.254.169.254" in offenders
+
+
+def test_check_command_catches_hex_ip():
+    scope = Scope.from_target("https://example.com")
+    ok, offenders = scope.check_command("ping 0xa9fea9fe")
+    assert not ok
+    assert "169.254.169.254" in offenders
+
+
+def test_check_command_catches_shorthand_ip():
+    scope = Scope.from_target("https://example.com")
+    ok, offenders = scope.check_command("curl 169.254")
+    assert not ok
+    assert "169.0.0.254" in offenders
+
+
+def test_check_command_catches_octal_octet_ip():
+    scope = Scope.from_target("https://example.com")
+    ok, offenders = scope.check_command("curl 192.168.001.1")
+    assert not ok
+    # inet_aton semantics: the "001" octet is octal -> 192.168.1.1
+    assert "192.168.1.1" in offenders
+
+
+def test_check_command_prose_numbers_not_flagged():
+    scope = Scope.from_target("https://example.com")
+    # A bare timestamp and a version string with no fetch verb are not hosts.
+    ok, offenders = scope.check_command(
+        "echo built 20261228 with gcc 12.3.1 && tar czf backup-20261228.tar.gz reports"
+    )
+    assert ok
+    assert offenders == []
+
+
+def test_check_command_verb_gated_version_not_flagged():
+    scope = Scope.from_target("https://example.com")
+    # `curl --version` prints versions like "8.5.0" — two/three-part numbers
+    # after curl must only be treated as hosts when they are the host token,
+    # i.e. NOT when they follow a flag like --version.
+    ok, offenders = scope.check_command("curl --version")
+    assert ok
+    assert offenders == []
+
+
+# ---------------------------------------------------------------------- #
 # metadata IPs and egress
 # ---------------------------------------------------------------------- #
 

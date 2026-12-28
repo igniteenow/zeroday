@@ -34,9 +34,10 @@ uv run python demo/app.py 5001 &          # serves http://127.0.0.1:5001
 uv run zeroday http://127.0.0.1:5001 --depth 1 --out ./reports
 
 # open the report
-#   reports/zeroday-<timestamp>.html   — human report
-#   reports/zeroday-<timestamp>.json   — machine-readable (dashboard input)
-#   reports/zeroday-<timestamp>.md     — markdown report
+#   reports/zeroday-<timestamp>.dashboard.html — filterable ARTEX-style dashboard
+#   reports/zeroday-<timestamp>.html           — human report
+#   reports/zeroday-<timestamp>.json           — machine-readable (dashboard input)
+#   reports/zeroday-<timestamp>.md             — markdown report
 ```
 
 No API keys needed — with no LLM configured the agent runs in fully
@@ -142,10 +143,11 @@ fallback occurred (`fell_back`, `refusals`).
 
 ## Dashboard (ARTEX-style, self-contained)
 
-Render a local dashboard from any report JSON — proof rate, severity cards,
-coverage frontier, verification, category bars, and a filterable findings table
-with evidence hashes. It embeds only a sanitized report subset (no provider key
-values, no raw transcript).
+Every engagement auto-writes `zeroday-<timestamp>.dashboard.html` alongside
+the JSON/markdown/HTML reports — proof rate, severity cards, coverage
+frontier, verification, category bars, and a filterable findings table with
+evidence hashes. It embeds only a sanitized report subset (no provider key
+values, no raw transcript). You can also re-render it from any report JSON:
 
 ```bash
 zeroday dashboard reports/juice9/zeroday-<stamp>.json --out reports/juice9/dashboard.html
@@ -192,7 +194,11 @@ they come into existence:
 * **Auto-created** — after an engagement, the agent reviews its top confirmed
   finding and writes a reusable skill for that technique (LLM-drafted when a
   key is configured, else a deterministic template). Auto-skills are marked
-  `created_by: agent`.
+  `created_by: agent`, and they record **how the finding was made**: the
+  exact proving request (method, URL, body), the response marker that made
+  it *confirmed*, the evidence SHA-256, the generated one-shot PoC, and a
+  *Direction* section (what a 30-year hacker tries next from this foothold —
+  e.g. a JWT kid-injection chains into authenticated IDOR).
 
 ```bash
 zeroday --list-skills                       # see what's in the library
@@ -323,14 +329,48 @@ Every command (`run_command`) and request (`send_request`) the agent runs
 passes a scope check against the engagement target **before the process or
 request exists** — out-of-scope URLs, bare hosts, IPs, and Host-header
 overrides are blocked and recorded in the report (`scope_blocks`). Scope is
-enforced on the *actual egress*, not just on planner records.
+enforced on the *actual egress*, not just on planner records. Obfuscated
+host forms that libc resolves (`curl 2852039166`, `ping 0xa9fea9fe`,
+`curl 169.254`, octal octets like `192.168.001.1`) are canonicalized and
+checked too; runtime-resolved names and base64-wrapped commands remain a
+documented residual no string gate can catch.
+
+`run_command` additionally refuses clearly destructive local commands
+(`rm -rf /`, `mkfs`, `dd of=/dev/…`, fork bombs, power control, disk
+format, recursive chmod/chown of root, wipefs/shred) — blocked and recorded
+in `command_blocks` before the process exists.
+
+## Security model
+
+* **Every finding is evidence-backed.** Confirmed means an observable
+  demonstration (evaluated marker, error differential, callback hit,
+  double-timing consistency) — never a payload merely reflected back.
+  Anything short of proof is labeled `suspected`. Reproduce-before-report
+  is on by default: confirmed findings are re-fired and downgraded if the
+  effect no longer shows.
+* **The LLM drives with operator privileges.** In interactive/ReAct mode
+  the model's `create_tool` executes generated Python and `run_command`
+  runs shell — with full user privileges, on the wire-scope-gated network.
+  This is the agent's escape hatch by design. All commands and created
+  tools are recorded in the report (`commands`, `created_tools`).
+* **Target content is untrusted.** Every tool result the model sees is
+  wrapped in a per-run nonce envelope that marks it as data, not
+  instructions. This is an *advisory* control — a sufficiently clever page
+  can still nudge a compliant model. For a run with no prompt-injection
+  surface at all, use deterministic mode (`--no-llm` or no LLM configured):
+  the deterministic autopilot runs every module with no model in the loop.
+* **Deception is detected, not trusted.** Responses that smell like a
+  honeypot fake win or tarpit are scored as they arrive
+  (`deception` in the report) so a target fighting back is visible.
 
 ## Deception resistance
 
 `zeroday/deception.py` scores observations for honeypot/tarpit artifacts:
 known canary banners, impossibly-easy "wins" (a context-free root shell in a
-first response), and response times that monotonically inflate (tarpit). A
-win that smells like a trap is flagged, not celebrated.
+first response), and response times that monotonically inflate (tarpit).
+The scorer is wired into the HTTP client — every response is scored as it
+arrives, and anything suspicious lands in the report's `deception` section.
+A win that smells like a trap is flagged, not celebrated.
 
 ## External tool adapters
 

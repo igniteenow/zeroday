@@ -660,6 +660,10 @@ class PentestAgent:
         # Coverage ledger: the report must be able to show what ran and what
         # was skipped (and why) — 'no gaps' is a claim we have to prove.
         self.info["coverage"] = self.coverage_ledger()
+        # Deception warnings: any response that smelled like a honeypot fake
+        # win lands here so the report can say the target fought back.
+        if self.client.deception_hits:
+            self.info["deception"] = self.client.deception_hits
         # Engine transparency: when running multi-engine, record each engine's
         # health/rotation state (names/models/base_urls only — never keys).
         status = getattr(self.llm, "status", None)
@@ -707,6 +711,15 @@ class PentestAgent:
             for rec in self.client.transcript:
                 f.write(json.dumps(asdict(rec), default=str) + "\n")
         paths["transcript"] = base + ".transcript.jsonl"
+        # ARTEX-style at-a-glance dashboard: filterable, evidence-hashed,
+        # sanitized (no key material, no raw transcript). Always emitted.
+        try:
+            from .dashboard import render_dashboard
+            with open(base + ".dashboard.html", "w", encoding="utf-8", newline="") as f:
+                f.write(render_dashboard(json.loads(to_json(self.findings, self.info, self.target))))
+            paths["dashboard"] = base + ".dashboard.html"
+        except Exception:
+            pass  # the dashboard is a bonus view; it must never fail a report
         return {"findings": self.findings, "info": self.info, "paths": paths}
 
     def _learn(self) -> None:
@@ -785,6 +798,7 @@ class PentestAgent:
             remediation=f.remediation,
             poc=f.poc or "",
             tags=f.tags or [],
+            evidence=f.evidence.as_dict() if f.evidence else None,
         )
         if skill is None:
             return None

@@ -279,13 +279,20 @@ def draft_skill_from_finding(
     remediation: str,
     poc: str,
     tags: list[str] | None = None,
+    evidence: dict | None = None,
 ) -> Skill | None:
-    """Produce a Skill from a single finding. LLM-drafted, else deterministic."""
+    """Produce a Skill from a single finding. LLM-drafted, else deterministic.
+
+    ``evidence`` is the finding's Evidence.as_dict() — the exact request that
+    proved it and the response marker that confirmed it — so the skill
+    records HOW it was found, not just WHAT was found.
+    """
     tags = tags or []
     if llm and llm.enabled:
         ctx = json.dumps({
             "title": title, "severity": severity, "endpoint": endpoint,
             "description": description, "remediation": remediation, "poc": poc,
+            "evidence": evidence or {},
         }, indent=2)
         text = llm.complete(_SKILL_DRAFT_SYSTEM, ctx, temperature=0.4, max_tokens=1200)
         data = LLM.parse_json(text)
@@ -304,7 +311,8 @@ def draft_skill_from_finding(
     return Skill(
         name=_slug(title),
         description=_first_sentence(title, description),
-        body=_template_body(title, severity, endpoint, description, remediation, poc),
+        body=_template_body(title, severity, endpoint, description, remediation,
+                            poc, evidence=evidence, tags=tags),
         tags=tags or ["detection"],
         category=_guess_category(title, tags),
         created_by="agent",
@@ -340,16 +348,77 @@ def _guess_category(title: str, tags: list[str]) -> str:
 
 
 def _template_body(title: str, severity: str, endpoint: str,
-                   description: str, remediation: str, poc: str) -> str:
+                   description: str, remediation: str, poc: str,
+                   evidence: dict | None = None,
+                   tags: list[str] | None = None) -> str:
+    ev = evidence or {}
+    ev_method = ev.get("method", "")
+    ev_url = ev.get("url", "")
+    ev_status = ev.get("status", "")
+    ev_req_body = (ev.get("request_body") or "").strip()
+    ev_resp = (ev.get("response_body") or "").strip()
+    ev_hash = ev.get("sha256", "")
+
+    # The exact exchange that proved the finding — this is the "how, what
+    # command, what direction" part a self-taught skill must preserve.
+    steps = [f"1. Identify the vulnerable surface: `{endpoint}`."]
+    n = 2
+    if ev_method or ev_url:
+        req_line = f"{ev_method or 'GET'} {ev_url or endpoint}"
+        steps.append(f"{n}. Send the proving request: `{req_line}`"
+                     + (f" (HTTP {ev_status})." if ev_status else "."))
+        n += 1
+    if ev_req_body:
+        steps.append(f"{n}. With the body:\n\n```\n{ev_req_body[:600]}\n```")
+        n += 1
+    if poc:
+        steps.append(f"{n}. Or one-shot it with the generated PoC:\n\n```bash\n{poc}\n```")
+        n += 1
+    if ev_resp:
+        steps.append(
+            f"{n}. Confirm the response *demonstrates* the flaw — the marker "
+            f"that made this confirmed:\n\n```\n{ev_resp[:600]}\n```"
+            + (f"\n(evidence sha256 `{ev_hash}`)" if ev_hash else ""))
+        n += 1
+
+    pivot = _pivot_direction(tags or [])
+    direction = (f"\n\n## Direction\n\n{pivot}" if pivot else "")
+
     return (
         f"# {title}\n\n"
-        f"Auto-generated from a **{severity}** finding on `{endpoint}`.\n\n"
+        f"Auto-generated from a **{severity}** confirmed finding on `{endpoint}`.\n\n"
         f"## When to use\n\n{description}\n\n"
-        f"## Procedure\n\n1. Identify the vulnerable surface (`{endpoint}`).\n"
-        f"2. Reproduce with the proof of concept:\n\n```bash\n{poc}\n```\n\n"
+        f"## How it was found (exact steps)\n\n" + "\n".join(steps) + "\n\n"
         f"## Pitfalls\n\n- Confirm the response *demonstrates* the flaw before "
         f"reporting it (an error string, evaluated marker, or measurable delay) — "
-        f"a payload merely reflected back is not confirmation.\n\n"
-        f"## Verification\n\n- Re-run the PoC and confirm the same observable effect.\n"
+        f"a payload merely reflected back is not confirmation.\n"
+        f"- If the marker is absent, report suspected, not confirmed.\n\n"
+        f"## Verification\n\n- Re-run the proving request and confirm the same observable effect.\n"
         f"- Remediation: {remediation}\n"
+        + direction
     )
+
+
+def _pivot_direction(tags: list[str]) -> str:
+    """What to try next, learned from the finding's class."""
+    t = set(tags or [])
+    moves = []
+    if "sqli" in t or "json" in t:
+        moves.append("- Extract ground truth (DB version, current user) and CVE-lookup it — "
+                     "impact versions guide the next attack wave.")
+    if "ssrf" in t:
+        moves.append("- Map the internal network blind (differential internal sweep), "
+                     "then read cloud metadata if link-local is reachable.")
+    if "weak-secret" in t or "kid-injection" in t or "jwk-injection" in t:
+        moves.append("- Use the forged token to reach authenticated IDOR, admin panels, "
+                     "and mass-assignment surfaces.")
+    if "eval" in t or "sjs" in t or "rce" in t:
+        moves.append("- Prove execution with a marker (arithmetic echo, infinite-loop "
+                     "sandbox error) before claiming RCE; then read a known file, never a shell.")
+    if "mass-assignment" in t:
+        moves.append("- Chain: register as admin → inventory privileged endpoints → "
+                     "demonstrate a state change with a throwaway record.")
+    if "oob" in t:
+        moves.append("- Keep the per-sink token discipline: every URL-accepting parameter "
+                     "gets its own token so callbacks attribute exactly.")
+    return "\n".join(moves)

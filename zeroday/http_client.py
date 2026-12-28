@@ -60,6 +60,11 @@ class HttpClient:
         self.session = requests.Session()
         self.session.headers.update(DEFAULT_HEADERS)
         self.transcript: list[Record] = []
+        # Honeypot/deception signals: responses that smell like a tarpit or a
+        # canned fake win (a root shell artifact with no exploit context) are
+        # scored as they arrive so the report can say "this target tried to
+        # deceive the agent" instead of trusting every 200.
+        self.deception_hits: list[dict] = []
         self._last_request = 0.0
         # Stateful auth-retry: when set, a 401/403 response triggers a single
         # retry with these headers appended (the "read error → fix → retry"
@@ -94,12 +99,36 @@ class HttpClient:
                 rec.response_body = resp.text[:TRANSCRIPT_BODY_CAP]
             except Exception:
                 rec.response_body = resp.content[:TRANSCRIPT_BODY_CAP].decode("utf-8", "replace")
+            self._check_deception(method, url, rec)
         if error:
             rec.error = error
         if body:
             rec.request_body = body
         self.transcript.append(rec)
         return rec
+
+    def _check_deception(self, method: str, url: str, rec: Record) -> None:
+        """Score one recorded response for honeypot/deception indicators.
+
+        Never raises, never blocks: a suspicious response is recorded with its
+        reasons so the report can show the target tried to deceive the agent.
+        Threshold 40 = the impossibly-easy fake-win signature on its own.
+        """
+        try:
+            from .deception import deception_score
+            score, reasons = deception_score({
+                "body": rec.response_body or "",
+                "headers": rec.response_headers or {},
+                "status": rec.status,
+                "url": url,
+            })
+        except Exception:
+            return
+        if score >= 40:
+            hit = {"method": method, "url": url, "score": score, "reasons": reasons}
+            self.deception_hits.append(hit)
+            print(f"    [deception] suspicious response ({score}/100): "
+                  f"{reasons[0] if reasons else ''} — {method} {url}")
 
     def request(
         self,

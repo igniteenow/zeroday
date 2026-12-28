@@ -44,6 +44,33 @@ def test_jwt_sign_round_trips_payload():
     assert payload["sub"] == "1"
 
 
+def test_jwt_kid_header_is_signed_with_forced_key():
+    # kid path-traversal attack: the token must carry the traversal `kid`
+    # and verify against the empty key the traversal forces (/dev/null).
+    tok = _jwt_sign({"alg": "HS256", "typ": "JWT", "kid": "../../../../../../dev/null"},
+                    {"role": "admin"}, "")
+    parts = tok.split(".")
+    header = json.loads(_b64url_decode(parts[0]))
+    assert header["kid"] == "../../../../../../dev/null"
+    # Empty-secret HMAC-SHA256 over "<h>.<p>".
+    import hashlib
+    import hmac as hmac_mod
+    expect = base64.urlsafe_b64encode(
+        hmac_mod.new(b"", f"{parts[0]}.{parts[1]}".encode(), hashlib.sha256).digest()
+    ).rstrip(b"=").decode()
+    assert parts[2] == expect
+
+
+def test_jwt_jwk_header_embeds_oct_key():
+    embedded = "zeroday-embedded-jwk"
+    tok = _jwt_sign({"alg": "HS256", "typ": "JWT",
+                     "jwk": {"kty": "oct", "k": _b64url_encode(embedded.encode())}},
+                    {"role": "admin"}, embedded)
+    header = json.loads(_b64url_decode(tok.split(".")[0]))
+    assert header["jwk"]["kty"] == "oct"
+    assert base64.urlsafe_b64decode(header["jwk"]["k"] + "=" * (-len(header["jwk"]["k"]) % 4)) == embedded.encode()
+
+
 def test_b64url_round_trip():
     raw = b"\xfb\xff\x00abc"
     assert _b64url_decode(_b64url_encode(raw)) == raw

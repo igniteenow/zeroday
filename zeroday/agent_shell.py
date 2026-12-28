@@ -342,6 +342,33 @@ def build_tool_schemas() -> list[dict]:
 # Tool executor — binds tool names to the live PentestAgent state
 # --------------------------------------------------------------------------- #
 
+# Commands that destroy local state. The scope gate only sees network
+# references; these patterns are refused even when the command touches nothing
+# on the network. Kept deliberately narrow (clearly-destructive only) so the
+# agent's legitimate tooling (nmap, nuclei, curl, python one-liners) is never
+# blocked.
+_DESTRUCTIVE_PATTERNS = [
+    (re.compile(r"\brm\s+(-[a-zA-Z]*[rf][a-zA-Z]*\s+)+\/\*?\s*(?:$|[;&|])"), "rm -rf of the filesystem root"),
+    (re.compile(r"\bmkfs(?:\.|\s|$)"), "filesystem format (mkfs)"),
+    (re.compile(r"\bdd\b[^|;&]*\bof=/dev/"), "raw disk write (dd of=/dev/…)"),
+    (re.compile(r"\b(shutdown|reboot|poweroff|halt)\b"), "system power control"),
+    (re.compile(r"\bformat\s+[a-zA-Z]:", re.I), "disk format"),
+    (re.compile(r"\bfdisk\b|\bdiskpart\b", re.I), "partition table manipulation"),
+    (re.compile(r":\(\)\s*\{\s*:\|:\s*&\s*\}\s*;:"), "fork bomb"),
+    (re.compile(r"\bchmod\s+(-[a-zA-Z]*R[a-zA-Z]*\s+)?[0-7]*[0-7]{3}\s+/\s*$"), "recursive chmod of the filesystem root"),
+    (re.compile(r"\bchown\s+-[a-zA-Z]*R[a-zA-Z]*\s+\S+\s+/\s*$"), "recursive chown of the filesystem root"),
+    (re.compile(r"\b(wipefs|shred)\b"), "data destruction tool"),
+]
+
+
+def _destructive_reason(command: str) -> str | None:
+    """Return why a command is refused as destructive, or None when it is not."""
+    for pattern, reason in _DESTRUCTIVE_PATTERNS:
+        if pattern.search(command):
+            return reason
+    return None
+
+
 class ToolExecutor:
     """Dispatches tool calls to a ``PentestAgent``, tracking what has run."""
 
@@ -407,8 +434,27 @@ class ToolExecutor:
     def _target_domain(self) -> str:
         return urlsplit(self.agent.target).hostname or ""
 
+    def _scope_host_arg(self, host: str) -> dict | None:
+        """Scope-gate a caller-supplied host/domain for recon tools.
+
+        Recon (subdomain enum, URL collection, dorks, port scan) must stay on
+        the authorized estate: an LLM-supplied host outside scope is refused
+        and recorded like any other scope block. Returns the block dict to
+        return early, or None when the host is in scope.
+        """
+        host = (host or "").strip().lower()
+        if not host:
+            return None  # caller will fall back to the target domain
+        ok, reason = self._scope.check_url("http://" + host)
+        if not ok:
+            return self._blocked("recon", f"{host!r} — {reason}")
+        return None
+
     def _tool_subdomain_enum(self, args: dict) -> dict:
         domain = args.get("domain") or self._target_domain()
+        blocked = self._scope_host_arg(domain)
+        if blocked:
+            return blocked
         result = subdomain_enum(domain)
         # Fold the subdomains into the engagement's endpoint list so later
         # modules (and the pivot loop) see them as in-scope hosts.
@@ -418,6 +464,9 @@ class ToolExecutor:
 
     def _tool_port_scan(self, args: dict) -> dict:
         host = args.get("host") or self._target_domain()
+        blocked = self._scope_host_arg(host)
+        if blocked:
+            return blocked
         ports = args.get("ports")
         result = port_scan(host, ports=list(ports) if ports else None)
         self.agent.info.setdefault("open_ports", {})[host] = result["open_ports"]
@@ -425,6 +474,9 @@ class ToolExecutor:
 
     def _tool_collect_urls(self, args: dict) -> dict:
         domain = args.get("domain") or self._target_domain()
+        blocked = self._scope_host_arg(domain)
+        if blocked:
+            return blocked
         result = collect_urls(domain)
         # Merge discovered URLs into the endpoint list (paths only) for modules.
         extra_paths = set()
@@ -440,6 +492,9 @@ class ToolExecutor:
 
     def _tool_dork(self, args: dict) -> dict:
         domain = args.get("domain") or self._target_domain()
+        blocked = self._scope_host_arg(domain)
+        if blocked:
+            return blocked
         engine = args.get("engine") or "both"
         result = run_dorks(domain, engine=engine)
         # Truncate bulky result bodies so the transcript stays bounded.
@@ -742,6 +797,15 @@ class ToolExecutor:
         if not ok:
             return self._blocked("command",
                                  f"{command!r} touches {', '.join(offenders)}")
+        # Destructiveness gate: the scope gate sees network references, but a
+        # command with no network reference can still destroy local state.
+        # These patterns are refused outright and recorded for the report.
+        destructive = _destructive_reason(command)
+        if destructive:
+            block = {"kind": "command", "detail": f"{command!r} — {destructive}"}
+            self.agent.info.setdefault("command_blocks", []).append(block)
+            return {"blocked": True,
+                    "error": f"destructive command refused: {destructive}"}
         # Record the command for attribution/audit.
         self.command_history.append({"command": command, "timeout": timeout})
         self.agent.info.setdefault("commands", []).append(command)

@@ -53,6 +53,15 @@ _NETWORK_TLDS = (
 
 _URL_RE = re.compile(r"https?://[^\s'\"<>|&;)`]+", re.IGNORECASE)
 _IPV4_RE = re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b")
+# Fetch-verb + obfuscated host: `curl 2852039166`, `ping 0xa9fea9fe`,
+# `curl 169.254`. The verb requirement keeps prose numbers unflagged.
+_VERBED_HOST_RE = re.compile(
+    r"\b(?:curl|wget|ping|nc|ncat|telnet|ftp|ssh|nmap|host|dig|nslookup|fetch)"
+    r"\s+(?:-\S+\s+)*"
+    # (?!\.\d): never misread a real 4-octet IP as shorthand (`192.168.1` of
+    # `192.168.1.1`); the dotted-quad loop above already handles those.
+    r"(?P<host>0x[0-9a-fA-F]{6,8}|\d{8,10}|\d{1,3}\.\d{1,3}(?:\.\d{1,3})?)\b(?!\.\d)"
+)
 _BARE_DOMAIN_RE = re.compile(
     r"\b(?:[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?\.)+"
     r"(?P<tld>[a-zA-Z]{2,})\b"
@@ -295,14 +304,56 @@ class Scope:
                 hosts.append(host)
 
         # IPv4 literals (validated; covers bare `curl 10.0.0.5` style calls).
+        # Python's ipaddress rejects octets with leading zeros ("192.168.001.1"),
+        # which inet_aton treats as octal — fall back to an octal parse so the
+        # obfuscated form is caught rather than silently dropped.
         for match in _IPV4_RE.finditer(cmd or ""):
             candidate = match.group(0)
             try:
                 ipaddress.IPv4Address(candidate)
+                addr = candidate
+            except ValueError:
+                parts = candidate.split(".")
+                # inet_aton semantics: an octet is octal ONLY when it has a
+                # leading zero ("001" -> 1); plain octets stay decimal.
+                if all(re.fullmatch(r"0[0-7]{1,2}|\d{1,2}|[12]\d{2}", p) for p in parts) \
+                        and any(len(p) > 1 and p.startswith("0") for p in parts):
+                    try:
+                        addr = str(ipaddress.IPv4Address(".".join(
+                            str(int(p, 8)) if len(p) > 1 and p.startswith("0")
+                            else str(int(p)) for p in parts)))
+                    except ValueError:
+                        continue
+                else:
+                    continue
+            if addr not in hosts:
+                hosts.append(addr)
+
+        # Obfuscated host literals behind a fetch verb (`curl 2852039166`,
+        # `ping 0xa9fea9fe`, `curl 169.254`): single-integer, hex, and
+        # shorthand IPv4 forms that inet_aton resolves but the regexes above
+        # never see. Verb-gated so version strings and timestamps in prose
+        # are not misflagged as hosts.
+        for match in _VERBED_HOST_RE.finditer(cmd or ""):
+            token = match.group("host")
+            try:
+                if token.lower().startswith("0x"):
+                    addr = str(ipaddress.IPv4Address(int(token, 16)))
+                elif "." in token:
+                    parts = token.split(".")
+                    if len(parts) == 2:
+                        addr = str(ipaddress.IPv4Address(
+                            (int(parts[0]) << 24) + int(parts[1])))
+                    else:
+                        addr = str(ipaddress.IPv4Address(
+                            (int(parts[0]) << 24) + (int(parts[1]) << 16) + int(parts[2])))
+                else:
+                    value = int(token)
+                    addr = str(ipaddress.IPv4Address(value)) if value <= 0xFFFFFFFF else None
             except ValueError:
                 continue
-            if candidate not in hosts:
-                hosts.append(candidate)
+            if addr and addr not in hosts:
+                hosts.append(addr)
 
         # Bare domains: word.tld with a real network TLD. Anything already
         # captured via a URL is skipped to keep the offender list clean.

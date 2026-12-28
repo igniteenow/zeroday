@@ -313,24 +313,124 @@ def probe_ssrf_surface(client: HttpClient, surface: list[dict]) -> list[Finding]
                 )
             )
         else:
-            findings.append(
-                Finding(
-                    title="SSRF surface (URL-accepting parameter)",
-                    severity="medium",
-                    category="ssrf",
-                    endpoint=f"{base}{sink['path']}",
-                    description=(
-                        f"Parameter `{k}` appears to accept a URL value and may reach a "
-                        "server-side fetcher (SSRF). No out-of-band callback was observed, "
-                        "so it is reported as a surface, not a confirmed flaw."
-                    ),
-                    remediation="Allow-list schemes/hosts for any server-side fetch; block internal addresses.",
-                    evidence=Evidence(method=sink["method"], url=f"{base}{sink['path']}", status=None),
-                    confidence="suspected",
-                    tags=["ssrf"],
+            # No OOB callback — go deeper than a bare surface note: a blind
+            # internal sweep. A closed-port control is compared against real
+            # internal services and the cloud-metadata endpoint; a materially
+            # different response proves the server fetched it for us.
+            sweep = _ssrf_internal_sweep(client, base, sink, k)
+            if sweep is not None:
+                findings.append(sweep)
+            else:
+                findings.append(
+                    Finding(
+                        title="SSRF surface (URL-accepting parameter)",
+                        severity="medium",
+                        category="ssrf",
+                        endpoint=f"{base}{sink['path']}",
+                        description=(
+                            f"Parameter `{k}` appears to accept a URL value and may reach a "
+                            "server-side fetcher (SSRF). No out-of-band callback was observed, "
+                            "so it is reported as a surface, not a confirmed flaw."
+                        ),
+                        remediation="Allow-list schemes/hosts for any server-side fetch; block internal addresses.",
+                        evidence=Evidence(method=sink["method"], url=f"{base}{sink['path']}", status=None),
+                        confidence="suspected",
+                        tags=["ssrf"],
+                    )
                 )
-            )
     return findings
+
+
+# Internal targets for the blind SSRF sweep. The control port must be one no
+# sane host listens on; any successful fetch against it would be a false
+# baseline, so it is probed first and the sweep is skipped when it answers.
+_SSRF_INTERNAL = [
+    ("http://127.0.0.1/", "web server on loopback:80"),
+    ("http://127.0.0.1:8080/", "alt web server on loopback:8080"),
+    ("http://127.0.0.1:3000/", "dev server on loopback:3000"),
+    ("http://127.0.0.1:6379/", "Redis on loopback:6379"),
+    ("http://169.254.169.254/latest/meta-data/", "cloud instance metadata"),
+]
+_SSRF_CONTROL = "http://127.0.0.1:9/"  # discard port — almost certainly closed
+_METADATA_MARKERS = (
+    "ami-id", "instance-id", "local-hostname", "availability-zone",
+    "security-credentials", "public-ipv4", "computeMetadata",
+)
+
+
+def _resp_sig(resp) -> tuple | None:
+    if resp is None:
+        return None
+    return (resp.status_code, len(resp.text or ""))
+
+
+def _ssrf_internal_sweep(client: HttpClient, base: str,
+                         sink: dict, param: str) -> Finding | None:
+    """Blind SSRF confirmation via differential internal probing.
+
+    Fires a closed-port control plus a small set of internal targets through
+    the URL-accepting parameter. Cloud-metadata markers in the body are
+    instant proof; otherwise a response that materially differs from the
+    control (an internal service answered where a dead port could not)
+    confirms blind SSRF. Returns a Finding or None.
+    """
+    path = sink["path"]
+    url_for = lambda u: f"{base}{path}?{urlencode({param: u})}"
+
+    control = client.get(url_for(_SSRF_CONTROL))
+    if control is None:
+        control_sig = None
+    else:
+        control_sig = _resp_sig(control)
+        # The "closed" port answered — the endpoint ignores the URL or a
+        # proxy intercepts everything; a differential would be meaningless.
+        if _METADATA_MARKERS[0] not in (control.text or ""):
+            return None
+
+    for probe_url, label in _SSRF_INTERNAL:
+        resp = client.get(url_for(probe_url))
+        if resp is None:
+            continue
+        body = resp.text or ""
+        marker = next((m for m in _METADATA_MARKERS if m in body), None)
+        if marker:
+            return Finding(
+                title="SSRF — cloud instance metadata read (confirmed)",
+                severity="critical",
+                category="ssrf",
+                endpoint=f"{base}{path}",
+                description=(
+                    f"Parameter `{param}` fetched the cloud metadata endpoint and the "
+                    f"response contains `{marker}` — the server reaches link-local "
+                    "infrastructure on our behalf. Instance identity and (on AWS) "
+                    "temporary IAM credentials are exposed."
+                ),
+                remediation="Block link-local/metadata ranges for server-side fetches; require IMDSv2 on AWS.",
+                evidence=Evidence(method="GET", url=f"{base}{path}?{urlencode({param: probe_url})}",
+                                  status=resp.status_code, response_body=body[:400]),
+                tags=["ssrf", "metadata", "confirmed"],
+            )
+        sig = (resp.status_code, len(resp.text or ""))
+        # Materially different from the dead-port control: an internal service
+        # actually answered through the server-side fetcher.
+        if control_sig is None or sig[0] != control_sig[0] or abs(sig[1] - control_sig[1]) > 60:
+            return Finding(
+                title=f"SSRF — internal service reachable: {label} (confirmed, blind)",
+                severity="high",
+                category="ssrf",
+                endpoint=f"{base}{path}",
+                description=(
+                    f"Parameter `{param}` produced a materially different response for "
+                    f"`{probe_url}` ({label}) than for a dead-port control — the server "
+                    "fetches internal addresses on our behalf, and the internal network "
+                    "can be mapped blind through this differential."
+                ),
+                remediation="Allow-list schemes/hosts for any server-side fetch; block internal address ranges.",
+                evidence=Evidence(method="GET", url=f"{base}{path}?{urlencode({param: probe_url})}",
+                                  status=resp.status_code, response_body=body[:300]),
+                tags=["ssrf", "internal", "blind", "confirmed"],
+            )
+    return None
 
 
 # ---------------------------------------------------------------------------

@@ -9,6 +9,8 @@ from __future__ import annotations
 import json
 from unittest import mock
 
+import pytest
+
 from zeroday.agent import PentestAgent
 from zeroday.agent_shell import (
     AgentLoop,
@@ -91,6 +93,60 @@ def test_run_command_timeout_is_handled(monkeypatch):
     result = json.loads(executor.call("run_command", {"command": "anything"}))
     assert result["exit"] == -1
     assert "timed out" in result["error"]
+
+
+# --------------------------------------------------------------------------- #
+# Destructive-command gate
+# --------------------------------------------------------------------------- #
+
+@pytest.mark.parametrize("cmd", [
+    "rm -rf /",
+    "rm -rf /*",
+    "mkfs /dev/sda1",
+    "dd if=/dev/zero of=/dev/sda",
+    "shutdown -h now",
+    "reboot",
+    ":(){ :|:& };:",
+    "wipefs -a /dev/sda",
+])
+def test_run_command_refuses_destructive(cmd):
+    executor = ToolExecutor(PentestAgent("http://127.0.0.1:1", use_toolchain=False, enable_browser=False))
+    result = json.loads(executor.call("run_command", {"command": cmd}))
+    assert result.get("blocked") is True
+    assert "destructive" in result["error"]
+    # Refusals are recorded for the report.
+    assert executor.agent.info.get("command_blocks")
+
+
+@pytest.mark.parametrize("cmd", [
+    "nmap -sV 127.0.0.1",
+    "curl -s http://127.0.0.1:1/api",
+    "rm -rf ./build",          # destructive-ish but local and relative: allowed
+    "python -c 'print(1)'",
+])
+def test_run_command_allows_legitimate(cmd):
+    executor = ToolExecutor(PentestAgent("http://127.0.0.1:1", use_toolchain=False, enable_browser=False))
+    result = json.loads(executor.call("run_command", {"command": cmd}))
+    assert not result.get("blocked")
+
+
+# --------------------------------------------------------------------------- #
+# Recon scope gate
+# --------------------------------------------------------------------------- #
+
+@pytest.mark.parametrize("tool,args", [
+    ("subdomain_enum", {"domain": "attacker.net"}),
+    ("port_scan", {"host": "attacker.net"}),
+    ("collect_urls", {"domain": "attacker.net"}),
+    ("dork", {"domain": "attacker.net"}),
+])
+def test_recon_tools_refuse_out_of_scope_host(tool, args):
+    # Loopback scope is loopback-only: an out-of-scope domain must be blocked
+    # before any network call happens.
+    executor = ToolExecutor(PentestAgent("http://127.0.0.1:1", use_toolchain=False, enable_browser=False))
+    result = json.loads(executor.call(tool, args))
+    assert result.get("blocked") is True
+    assert executor.agent.info.get("scope_blocks")
 
 
 # --------------------------------------------------------------------------- #
