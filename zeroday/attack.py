@@ -19,7 +19,7 @@ from typing import Any, Callable
 
 from .findings import Finding
 from .http_client import HttpClient
-from .llm import LLM
+from .llm import LLM, LLMRouter
 from .raw_http import RawHTTP
 
 # OWASP Top 10 (2021) reference — used to map modules to categories.
@@ -46,7 +46,7 @@ class AttackContext:
     endpoints: list[str]
     info: dict
     raw: RawHTTP | None = None
-    llm: LLM | None = None
+    llm: LLM | LLMRouter | None = None
     target: str = ""
     config: dict = field(default_factory=dict)
     browser: Any | None = None  # lazily-shared headless browser (fail-closed)
@@ -98,7 +98,11 @@ class AttackEngine:
 
     def __init__(self) -> None:
         # Modules are registered at import time (see bottom of this module).
-        pass
+        # Errors/attempts are recorded here so a failing module becomes ledger
+        # data (a stalled coverage cell), never a fake target finding.
+        self.errors: dict[str, str] = {}
+        self.attempts: dict[str, int] = {}
+        self.failed_attempts: dict[str, int] = {}
 
     @property
     def modules(self) -> dict[str, AttackModule]:
@@ -123,24 +127,16 @@ class AttackEngine:
         mod = get_module(name)
         if mod is None:
             return []
+        self.attempts[name] = self.attempts.get(name, 0) + 1
         try:
-            return mod.run(ctx)
+            result = mod.run(ctx)
         except Exception as e:  # a failing module must not abort the engagement
-            from .findings import Evidence
-
-            return [
-                Finding(
-                    title=f"Attack module `{name}` errored",
-                    severity="info",
-                    category="engine",
-                    endpoint=ctx.target or ctx.client.base_url,
-                    description=f"The module raised {type(e).__name__}: {e}. "
-                    "The engagement continued; this is not a target finding.",
-                    remediation="Review the module against this target manually.",
-                    evidence=Evidence(method="INTERNAL", url=ctx.target or "", status=None),
-                    tags=["engine-error"],
-                )
-            ]
+            self.errors[name] = f"{type(e).__name__}: {e}"
+            self.failed_attempts[name] = self.failed_attempts.get(name, 0) + 1
+            return []
+        # A successful (re)run clears any prior transient error.
+        self.errors.pop(name, None)
+        return result
 
     def run(
         self,

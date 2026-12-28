@@ -49,23 +49,36 @@ def _toolchain_lines(info: dict) -> list[str]:
 
 
 def _coverage_lines(coverage: dict) -> list[str]:
-    """Render the coverage ledger: what ran, what was skipped, and why.
+    """Render the coverage ledger + frontier: what ran, what stalled, why.
 
     This is the report's proof that no attack class was silently skipped —
     every registered module appears either in the run table or in the
-    not-run list with an explicit reason.
+    not-run list with an explicit reason, and errored modules settle as
+    stalled frontier cells (retried once) rather than fake findings.
     """
     lines = [
         "\n## Coverage ledger\n",
         f"{coverage.get('modules_run', 0)} of {coverage.get('modules_registered', 0)} "
         f"attack modules executed; {coverage.get('endpoints_enumerated', 0)} endpoints, "
-        f"{coverage.get('surface_inputs', 0)} input surfaces enumerated.\n",
-        "| Module | Runs | Findings |\n|---|---|---|",
+        f"{coverage.get('surface_inputs', 0)} input surfaces enumerated. "
+        f"Frontier: {coverage.get('untested_cells', 0)} untested, "
+        f"{coverage.get('stalled_cells', 0)} stalled.\n",
+        "| Module | Attempts | Findings | Outcome |\n|---|---|---|---|",
     ]
     for name, rec in (coverage.get("run") or {}).items():
         lines.append(
-            f"| {name} | {rec.get('runs', 0)} | {rec.get('findings', 0)} "
-            f"({rec.get('outcome', '')}) |")
+            f"| {name} | {rec.get('attempts', rec.get('runs', 0))} | "
+            f"{rec.get('findings', 0)} | {rec.get('outcome', '')} |")
+    stalled = {
+        name: cell for name, cell in (coverage.get("frontier") or {}).items()
+        if cell.get("state") == "stalled"
+    }
+    if stalled:
+        lines.append("\n## Coverage frontier\n")
+        lines.append("Stalled cells (module error, retried once, **not** reported as target findings):")
+        for name, cell in stalled.items():
+            err = str(cell.get("error", "")).splitlines()[0][:160]
+            lines.append(f"- `{name}` — {cell.get('failed_attempts', 0)} failed attempt(s): {err}")
     not_run = coverage.get("not_run") or []
     if not_run:
         lines.append("\n**Not executed:**")
@@ -111,6 +124,81 @@ def _reasoning_lines(info: dict) -> list[str]:
     return lines
 
 
+def _bugclass_lines(matrix: dict) -> list[str]:
+    """Render the bug-class coverage matrix: tested/partial/unknown per class.
+
+    'Never assume safe' in report form: classes that did not fully run are
+    listed as UNKNOWN, with the reason — never silently absent.
+    """
+    summary = matrix.get("_summary") or {}
+    lines = [
+        "\n## Bug-class coverage matrix\n",
+        f"{summary.get('tested', 0)}/{summary.get('classes', 0)} bug classes fully tested "
+        f"({summary.get('pct', 0)}%); {summary.get('unknown', 0)} class(es) partial or unknown.\n",
+        "| Bug class | State | Modules run | Findings |",
+        "|---|---|---|---|",
+    ]
+    for cls, cell in matrix.items():
+        if cls.startswith("_"):
+            continue
+        state = cell.get("state", "")
+        mark = {"tested": "✅ tested", "partial": "🟡 partial",
+                "untested": "❓ UNKNOWN", "not_applicable": "➖ n/a"}.get(state, state)
+        row = f"| {cell.get('label', cls)} | {mark} | {cell.get('ran', 0)}/{cell.get('modules', 0)} | {cell.get('findings', 0)} |"
+        if cell.get("reason") and state in ("untested", "partial"):
+            row = row[:-1] + f" — {cell['reason']} |"
+        lines.append(row)
+    return lines
+
+
+def _research_lines(info: dict) -> list[str]:
+    """Render the research log: what the agent looked up and WHY (each trigger)."""
+    research = info.get("research") or {}
+    notes = research.get("notes") or []
+    if not notes:
+        return []
+    lines = [
+        "\n## Research log (what the agent researched, and why)\n",
+        "| Trigger | Query | Source | Status | Hits |",
+        "|---|---|---|---|---|",
+    ]
+    for n in notes:
+        hits = ", ".join(
+            h.get("id") or h.get("skill") or h.get("prior_finding") or ""
+            for h in (n.get("hits") or [])[:3])
+        lines.append(f"| {n.get('trigger', '')} | {n.get('query', '')} | "
+                     f"{n.get('source', '')} | {n.get('status', '')} | {hits} |")
+    return lines
+
+
+def _learning_lines(info: dict) -> list[str]:
+    """Render learning state: history depth + weights that shaped this plan."""
+    learning = info.get("learning") or {}
+    lines: list[str] = []
+    wins = info.get("warm_start") or []
+    if wins:
+        lines.append("\n## Warm start (prior confirmed wins recalled)\n")
+        for w in wins:
+            lines.append(f"- {w.get('title')} — technique `{w.get('technique')}`")
+    if learning:
+        weights = learning.get("weights") or {}
+        tuned = {k: v for k, v in weights.items() if v != 1.0}
+        lines.append("\n## Learning (cross-engagement memory)\n")
+        lines.append(
+            f"- Stack signature: `{learning.get('stack_sig', '')}` — "
+            f"{learning.get('engagements_on_stack', 0)} past engagement(s) on this stack, "
+            f"{learning.get('engagements_total', 0)} total in memory")
+        if tuned:
+            lines.append("- History-informed priorities this run: "
+                         + ", ".join(f"`{k}` ×{v}" for k, v in sorted(tuned.items())))
+        else:
+            lines.append("- Not enough history yet to re-weight priorities "
+                         "(learning is earned, not assumed).")
+    if info.get("learning_recorded"):
+        lines.append(f"- Recorded {info['learning_recorded']} module outcome(s) from this run.")
+    return lines
+
+
 def to_json(findings: list[Finding], info: dict, target: str) -> str:
     payload = {
         "target": target,
@@ -139,8 +227,12 @@ def to_markdown(findings: list[Finding], info: dict, target: str) -> str:
         lines.append("\n## WAF / CDN detected\n\n- " + "\n- ".join(sorted(set(info["waf"]))))
     lines.append("\n## Toolchain\n\n" + "\n".join(_toolchain_lines(info)))
     lines.extend(_reasoning_lines(info))
+    lines.extend(_research_lines(info))
     if info.get("coverage"):
         lines.extend(_coverage_lines(info["coverage"]))
+        if info["coverage"].get("bug_classes"):
+            lines.extend(_bugclass_lines(info["coverage"]["bug_classes"]))
+    lines.extend(_learning_lines(info))
     if info.get("tls"):
         lines.append("\n## TLS certificate\n\n- Subject: " + str(info["tls"].get("subject", "")))
         lines.append("- Issuer: " + str(info["tls"].get("issuer", "")))

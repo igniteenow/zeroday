@@ -40,7 +40,7 @@ try:
 except ImportError:  # pragma: no cover - PyYAML is a declared dependency
     yaml = None
 
-from .llm import LLM
+from .llm import LLM, LLMRouter
 
 STALE_AFTER_DAYS = 60  # a skill unused for this long is flagged stale
 
@@ -271,7 +271,7 @@ _SKILL_DRAFT_SYSTEM = (
 
 
 def draft_skill_from_finding(
-    llm: LLM | None,
+    llm: LLM | LLMRouter | None,
     title: str,
     severity: str,
     endpoint: str,

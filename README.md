@@ -2,15 +2,50 @@
 
 An **autonomous, end-to-end web application pentest agent**. One command runs
 the whole engagement with no human check-ins: passive recon, stack fingerprinting,
-WAF/CDN detection, endpoint enumeration, evidence-backed vulnerability probing,
-an **iterative plan → attack → observe → pivot → re-attack loop**, an optional LLM
-reasoning layer, and professional reporting (JSON + Markdown + self-contained HTML)
-plus a full request/response audit trail.
+WAF/CDN detection, **research** (the agent looks up what your stack is already
+known to suffer from before firing a payload), endpoint enumeration,
+evidence-backed vulnerability probing across **12 bug classes / 46 attack
+modules**, an **iterative plan → attack → observe → pivot → re-attack loop**,
+**exploit chaining** (tiny proven bugs composed into the biggest attack path),
+**cross-engagement learning** (it gets measurably better every run), an optional
+LLM reasoning layer, and professional reporting (JSON + Markdown + self-contained
+HTML) plus a full request/response audit trail.
 
 **Every finding ships a reproducible proof of concept (a ready-to-run `curl`
 command), not just an assertion.** A finding is "confirmed" only when the response
 demonstrates the flaw — or, for blind/SSRF classes, when an out-of-band canary
-proves it — otherwise it is labeled "suspected".
+proves it — otherwise it is labeled "suspected". Untested bug classes are
+reported as **UNKNOWN, never as safe**.
+
+## Quickstart (5 minutes, zero config)
+
+```bash
+git clone https://github.com/igniteenow/zeroday.git
+cd zeroday
+
+# install (recommended: uv — https://docs.astral.sh/uv/)
+uv venv && uv pip install -e .
+
+# sanity: environment self-check
+uv run zeroday doctor
+
+# prove it end-to-end against the bundled intentionally-vulnerable demo app
+uv run python demo/app.py 5001 &          # serves http://127.0.0.1:5001
+uv run zeroday http://127.0.0.1:5001 --depth 1 --out ./reports
+
+# open the report
+#   reports/zeroday-<timestamp>.html   — human report
+#   reports/zeroday-<timestamp>.json   — machine-readable (dashboard input)
+#   reports/zeroday-<timestamp>.md     — markdown report
+```
+
+No API keys needed — with no LLM configured the agent runs in fully
+deterministic mode and still produces a complete, evidence-backed report.
+Against your own authorized target, just replace the URL:
+
+```bash
+uv run zeroday https://your-authorized-target.com --out ./reports
+```
 
 ## Install (any OS — Linux, macOS, Windows)
 
@@ -65,7 +100,9 @@ uv run zeroday http://127.0.0.1:5001 --depth 1 --out ./reports
 Options: `--depth` (crawl depth), `--rate` (seconds/request), `--timeout`,
 `--verify-tls`, `--out` (report dir), `--scope FILE`, `--wordlist FILE`,
 `--waves N` (iterative attack waves, default 2), `--no-toolchain`, `--llm` /
-`--no-llm`, `--model`, `--base-url`.
+`--no-llm`, `--model`, `--base-url`, `--no-verify-findings`,
+`--no-learning` (disable cross-engagement learning), `--no-research`
+(disable CVE/technique research).
 
 ## Run it as an agent (interactive / ReAct), not a harness
 
@@ -102,6 +139,17 @@ scope, and — if the model still refuses — **falls back to deterministic
 execution** so the authorised scan completes anyway. A transport/API failure
 mid-loop triggers the same fallback. The result report records whether a
 fallback occurred (`fell_back`, `refusals`).
+
+## Dashboard (ARTEX-style, self-contained)
+
+Render a local dashboard from any report JSON — proof rate, severity cards,
+coverage frontier, verification, category bars, and a filterable findings table
+with evidence hashes. It embeds only a sanitized report subset (no provider key
+values, no raw transcript).
+
+```bash
+zeroday dashboard reports/juice9/zeroday-<stamp>.json --out reports/juice9/dashboard.html
+```
 
 ## Recon & OSINT (real recon, not just one host)
 
@@ -166,12 +214,64 @@ local SQLite store at `~/.zeroday/knowledge.db`. A later run against the same
 domain can `recall` prior findings instead of starting cold — zeroday's answer
 to ARTEX's dual-graph architecture, self-contained (stdlib, no Postgres).
 
-## Reproduce-before-report
+## Reproduce-before-report (default on)
 
-With `--verify-findings`, zeroday re-issues each *confirmed* finding before
-writing the report and downgrades any that no longer demonstrate their effect
-to `suspected` (tagged `failed-recheck`). A finding is only worth reporting if
-it reproduces a second time.
+zeroday re-issues each *confirmed* finding before writing the report and
+downgrades any that no longer demonstrate their effect to `suspected` (tagged
+`failed-recheck`). A finding is only worth reporting if it reproduces a second
+time. Use `--no-verify-findings` to disable this when speed matters more than
+precision.
+
+## Learning engine (zeroday gets better with time)
+
+Every engagement records each module's **outcome** (attempts, confirmed,
+suspected, stalled) keyed by a normalized **stack signature** (the tech
+fingerprint, versions stripped so lessons transfer across patch levels), plus
+a `generic` bucket so learning carries to never-seen stacks. Before planning,
+the decision engine multiplies module priorities by the learned weight for
+this stack — what works runs earlier, what never works drifts later (bounded
+×0.55–×1.6, and the coverage sweep still runs **everything**: learning
+reorders the hunt, it never amputates it). Weights are only trusted after
+repeat engagements — learning is earned, not assumed. Disable with
+`--no-learning`.
+
+## Research engine (knows how AND when to research)
+
+A senior hacker asks "what is this stack already known to suffer from?"
+before firing a payload. zeroday codifies the instinct with four auditable
+triggers, each recorded in the report's research log:
+
+| Trigger | Fires when | Action |
+|---|---|---|
+| `versioned-component` | fingerprint has product+version | NVD CVE lookup (cached 7d) |
+| `impact-extracted` | a chain proof exfiltrated a version string | targeted CVE lookup on that build |
+| `technique-uncharted` | confirmed technique has no local playbook | search skills + knowledge store |
+| `converged-empty` | waves confirmed nothing | deeper research — **never assume safe** |
+
+CVE hits map back into attack hypotheses (`source: research`), so reading
+about a bug and hunting for it are one motion. Fully fail-closed: offline
+research degrades to a logged note, never a failed engagement. Disable with
+`--no-research`.
+
+## Chain composition (the tiny bug → the biggest one)
+
+Beyond single-finding impact proofs, zeroday composes **multi-bug attack
+paths** from proven findings: user-enumeration + weak-password-policy →
+credential-stuffing ATO; JWT forgery + IDOR → full data read; permissive
+CORS + SameSite-less session cookie → cross-origin session theft; open
+redirect + auth surface → token theft; SSRF + metadata reachability →
+internal pivot; and more. The strict gate: a composed chain is `confirmed`
+only when **every link is confirmed** — one suspected link keeps the whole
+chain suspected. Composition is pure reasoning over proven findings; it sends
+no new traffic to the target.
+
+## Bug-class coverage matrix (never assume safe)
+
+The report's bug-class matrix maps all 46 attack modules onto 12 bug classes
+(injection, XSS, access control, auth, crypto, misconfiguration, components,
+integrity, SSRF, business logic, API, file access) with a per-class verdict:
+`tested`, `partial`, `not_applicable` (operator-disabled), or **UNKNOWN** —
+an untested class is stated as unknown with the reason, never as safe.
 
 ## Exploit chaining (find it, then prove impact)
 
@@ -244,11 +344,13 @@ it.
 
 ## Coverage ledger (proof nothing was skipped)
 
-Every report carries a **coverage ledger**: each of the registered attack
-modules (44 today — from SQLi/XSS/SSRF to subdomain takeover, CSRF,
-WebSocket/CSWSH, and cache poisoning) listed with run and finding counts, and
-any module that did not run with an explicit reason (`--no-race`,
-`--no-browser`, ...). "No gaps" is data in the report, not a claim.
+Every report carries a **coverage ledger + frontier**: each of the registered
+attack modules (46 today — from SQLi/XSS/SSRF to subdomain takeover, CSRF,
+WebSocket/CSWSH, cache poisoning, sensitive-data exposure, and broken authentication) listed with run/attempt/finding counts,
+and any module that did not run with an explicit reason (`--no-race`,
+`--no-browser`, ...). A module that errors is retried once; if it still fails it
+is recorded as a **stalled** frontier cell (with the error), never as a fake
+"module errored" target finding. "No gaps" is data in the report, not a claim.
 
 ## Guard mode (when the LLM says no)
 
@@ -262,9 +364,8 @@ reframe → decompose → rotate → autopilot
 ```
 
 - `--guard standard` (default): reframe → decompose → deterministic autopilot.
-- `--guard strict`: additionally rotate mid-loop to a fallback brain
-  configured via `PENTEST_LLM_FALLBACK_API_KEY` / `_BASE_URL` / `_MODEL`
-  (e.g. a local Ollama) before falling back.
+- `--guard strict`: additionally rotate mid-loop across every configured engine
+  (primary → fallback → `PENTEST_LLM_ENGINES` extras) before falling back.
 - `--guard off`: legacy behavior.
 - Every intervention is recorded and rendered in the report
   (`info["guard"]`) — guard mode is transparent, not a silent jailbreak. It
@@ -356,8 +457,40 @@ export PENTEST_LLM_BASE_URL="https://api.deepseek.com/v1"   # or OPENAI_BASE_URL
 export PENTEST_LLM_MODEL="deepseek-chat"  # default: gpt-4o-mini
 ```
 
-Works with OpenAI, DeepSeek, OpenRouter, Ollama, LM Studio, etc. No key set →
-deterministic mode, still a complete report.
+Works with OpenAI, DeepSeek, OpenRouter, Ollama, Kimi/Moonshot, LM Studio, etc. No key set →
+deterministic mode, still a complete report. Provider presets are selected with
+`PENTEST_LLM_PROVIDER` (`openai`, `deepseek`, `openrouter`, `ollama`, `kimi`,
+`anthropic`/`claude`, or `custom`); keys stay in provider env vars
+(`OPENAI_API_KEY`, `DEEPSEEK_API_KEY`, `OPENROUTER_API_KEY`,
+`MOONSHOT_API_KEY`/`KIMI_API_KEY`, `ANTHROPIC_API_KEY`, `OLLAMA_API_KEY` for
+remote Ollama). Local Ollama needs no key. Claude/Anthropic uses the native
+`/v1/messages` adapter; other OpenAI-compatible endpoints use
+`PENTEST_LLM_BASE_URL` + `PENTEST_LLM_MODEL`.
+
+### Multi-engine roster (all brains, health-aware)
+
+zeroday can carry **all configured engines at once** instead of betting the
+engagement on one provider. The primary engine uses the variables above; add a
+guard fallback and any number of extra engines. The router stays on the healthy
+active engine and rotates only when a provider errors/stalls or strict guard
+mode rotates after a refusal — never naive A,B,A,B rotation.
+
+```bash
+# Optional guard fallback (used by --guard strict)
+export PENTEST_LLM_FALLBACK_API_KEY="..."
+export PENTEST_LLM_FALLBACK_BASE_URL="http://localhost:11434/v1"
+export PENTEST_LLM_FALLBACK_MODEL="llama3.1"
+
+# Extra engines: JSON list or compact `name|base_url|model|api_key_env` list.
+# Keys are read from the named env vars only — never written to disk or shown.
+export PENTEST_LLM_ENGINES='ollama|http://localhost:11434/v1|llama3.1|OLLAMA_API_KEY;openrouter|https://openrouter.ai/api/v1|meta/llama|OPENROUTER_API_KEY'
+export OLLAMA_API_KEY="..."
+export OPENROUTER_API_KEY="..."
+```
+
+Reports include `info["llm_engines"]` (names, models, base URLs, failures,
+rotations — never key material), and `zeroday doctor` shows which engine env
+vars are set.
 
 When the LLM is enabled it also drives the **pivot step**: after wave 1 it reads
 the actual findings and proposes targeted follow-up checks (specific endpoint +

@@ -21,7 +21,7 @@ import re
 from dataclasses import dataclass, field
 
 from .attack import get_module, module_names
-from .llm import LLM
+from .llm import LLM, LLMRouter
 
 # Module name -> (default weight, owasp label used in rationale). The weight
 # reflects expected severity/impact; the decision engine multiplies by confidence.
@@ -76,7 +76,7 @@ class TargetModel:
 class ReasoningEngine:
     """Produces hypotheses about the target from recon data (+ optional LLM)."""
 
-    def __init__(self, llm: LLM | None = None) -> None:
+    def __init__(self, llm: LLM | LLMRouter | None = None) -> None:
         self.llm = llm
 
     # ------------------------------------------------------------------ API
@@ -302,8 +302,18 @@ class DecisionEngine:
     """Scores hypotheses and emits an ordered attack plan."""
 
     def plan(self, hypotheses: list[Hypothesis], info: dict | None = None,
-             max_modules: int = 60) -> list[PlanStep]:
+             max_modules: int = 60,
+             learned_weights: dict[str, float] | None = None) -> list[PlanStep]:
         steps: dict[str, PlanStep] = {}
+        weights = learned_weights or {}
+
+        def _learned(name: str, base: float) -> tuple[float, str]:
+            """Apply the learning engine's multiplier, bounded and annotated."""
+            w = weights.get(name, 1.0)
+            if w == 1.0:
+                return base, ""
+            return base * w, f" [learned x{w:.2f} on this stack]"
+
         # Always-on modules first (cheap, universal) at a modest priority.
         for name in ALWAYS_ON:
             mod = get_module(name)
@@ -317,12 +327,13 @@ class DecisionEngine:
             sev_w = SEVERITY_WEIGHT.get(mod.default_severity, 3.0)
             conf_w = CONFIDENCE_WEIGHT.get(h.confidence, 0.7)
             boost = 0.3 if h.source == "llm" else 0.0
-            priority = sev_w * conf_w + boost
+            priority, note = _learned(h.attack_class, sev_w * conf_w + boost)
+            rationale = h.rationale + note
             # Highest-confidence rationale wins; otherwise keep the richer one.
             if h.attack_class not in steps:
-                steps[h.attack_class] = PlanStep(h.attack_class, priority, h.rationale, list(mod.owasp))
+                steps[h.attack_class] = PlanStep(h.attack_class, priority, rationale, list(mod.owasp))
             elif priority > steps[h.attack_class].priority:
-                steps[h.attack_class] = PlanStep(h.attack_class, priority, h.rationale, list(mod.owasp))
+                steps[h.attack_class] = PlanStep(h.attack_class, priority, rationale, list(mod.owasp))
 
         ordered = sorted(steps.values(), key=lambda s: -s.priority)
 

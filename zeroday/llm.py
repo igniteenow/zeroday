@@ -12,6 +12,16 @@ still produces a complete report. Configuration is read from the environment
 Compatible with OpenAI, DeepSeek (``https://api.deepseek.com/v1``,
 ``deepseek-chat``), OpenRouter, Ollama, LM Studio and any OpenAI-compatible
 endpoint. Uses only the existing ``requests`` dependency — no SDK, no new pins.
+
+Multi-engine mode (``LLMRouter``) lets zeroday carry *all* configured brains at
+once and rotate around dead/unhealthy providers instead of following a naive
+A,B,A,B list. Extra engines are configured without writing secrets to disk:
+
+- ``PENTEST_LLM_ENGINES`` — JSON list or compact list. Examples:
+  ``[{"name":"ollama","base_url":"http://localhost:11434/v1","model":"llama3.1","api_key_env":"OLLAMA_API_KEY"}]``
+  or ``ollama|http://localhost:11434/v1|llama3.1|OLLAMA_API_KEY;openrouter|https://openrouter.ai/api/v1|meta/llama|OPENROUTER_API_KEY``
+- ``api_key_env`` names the environment variable holding that engine's key; the
+  value is read only from the environment and is never shown by ``doctor``.
 """
 
 from __future__ import annotations
@@ -24,6 +34,50 @@ import requests
 
 DEFAULT_MODEL = "gpt-4o-mini"
 DEFAULT_BASE_URL = "https://api.openai.com/v1"
+DEFAULT_FALLBACK_BASE_URL = "http://localhost:11434/v1"
+DEFAULT_FALLBACK_MODEL = "llama3.1"
+
+# Provider presets (env-only keys; values are never shown by doctor/reports).
+# The default surface stays OpenAI-compatible (Hermes/LiteLLM style); Anthropic
+# gets a native adapter because its /messages API is not OpenAI-shaped.
+PROVIDER_PRESETS: dict[str, dict] = {
+    "openai": {
+        "base_url": DEFAULT_BASE_URL,
+        "model": DEFAULT_MODEL,
+        "keys": ("PENTEST_LLM_API_KEY", "OPENAI_API_KEY"),
+    },
+    "deepseek": {
+        "base_url": "https://api.deepseek.com/v1",
+        "model": "deepseek-chat",
+        "keys": ("PENTEST_LLM_DEEPSEEK_API_KEY", "DEEPSEEK_API_KEY",
+                 "PENTEST_LLM_API_KEY"),
+    },
+    "openrouter": {
+        "base_url": "https://openrouter.ai/api/v1",
+        "model": "openai/gpt-4o-mini",
+        "keys": ("PENTEST_LLM_OPENROUTER_API_KEY", "OPENROUTER_API_KEY",
+                 "PENTEST_LLM_API_KEY"),
+    },
+    "ollama": {
+        "base_url": DEFAULT_FALLBACK_BASE_URL,
+        "model": DEFAULT_FALLBACK_MODEL,
+        "keys": ("PENTEST_LLM_OLLAMA_API_KEY", "OLLAMA_API_KEY",
+                 "PENTEST_LLM_API_KEY"),
+        "keyless": True,
+    },
+    "kimi": {
+        "base_url": "https://api.moonshot.ai/v1",
+        "model": "kimi-k3",
+        "keys": ("PENTEST_LLM_KIMI_API_KEY", "MOONSHOT_API_KEY",
+                 "KIMI_API_KEY", "PENTEST_LLM_API_KEY"),
+    },
+    "anthropic": {
+        "base_url": "https://api.anthropic.com",
+        "model": "claude-sonnet-4-5",
+        "keys": ("PENTEST_LLM_ANTHROPIC_API_KEY", "ANTHROPIC_API_KEY",
+                 "CLAUDE_API_KEY"),
+    },
+}
 
 
 def _env(*names: str, default: str | None = None) -> str | None:
@@ -43,17 +97,29 @@ class LLM:
         base_url: str | None = None,
         model: str | None = None,
         timeout: float = 60.0,
+        provider: str | None = None,
     ) -> None:
-        self.api_key = (
-            api_key if api_key is not None
-            else _env("PENTEST_LLM_API_KEY", "OPENAI_API_KEY")
-        )
+        provider_name = (provider or _env("PENTEST_LLM_PROVIDER", default="custom") or "custom").strip().lower()
+        if provider_name == "claude":
+            provider_name = "anthropic"
+        preset = PROVIDER_PRESETS.get(provider_name, {})
+        self.provider = provider_name if preset else "custom"
+        key_names = preset.get("keys", ("PENTEST_LLM_API_KEY", "OPENAI_API_KEY"))
+        self.api_key = api_key if api_key is not None else _env(*key_names)
         self.base_url = (
             base_url if base_url is not None
-            else _env("PENTEST_LLM_BASE_URL", "OPENAI_BASE_URL", default=DEFAULT_BASE_URL)
+            else _env("PENTEST_LLM_BASE_URL", "OPENAI_BASE_URL",
+                      default=preset.get("base_url", DEFAULT_BASE_URL))
         ).rstrip("/")
-        self.model = model if model is not None else _env("PENTEST_LLM_MODEL", default=DEFAULT_MODEL)
+        self.model = (
+            model if model is not None
+            else _env("PENTEST_LLM_MODEL", default=preset.get("model", DEFAULT_MODEL))
+        )
         self.timeout = timeout
+        # Local Ollama commonly has no API key; use a harmless placeholder so
+        # the OpenAI-compatible local endpoint can be reached without secrets.
+        if preset.get("keyless") and not self.api_key:
+            self.api_key = "ollama"
 
     @property
     def enabled(self) -> bool:
@@ -104,6 +170,9 @@ class LLM:
         """
         if not self.enabled:
             return None
+        if self.provider == "anthropic":
+            return self._chat_anthropic(
+                messages, temperature=temperature, max_tokens=max_tokens, tools=tools)
         payload: dict = {
             "model": self.model,
             "messages": messages,
@@ -127,6 +196,118 @@ class LLM:
             return r.json()
         except Exception:
             return None
+
+    def _anthropic_messages(self, messages: list[dict]) -> tuple[str, list[dict]]:
+        """Convert OpenAI-style messages to Anthropic system + content blocks."""
+        system_parts: list[str] = []
+        out: list[dict] = []
+        for msg in messages or []:
+            role = msg.get("role")
+            content = msg.get("content") or ""
+            if role == "system":
+                system_parts.append(str(content))
+                continue
+            if role == "assistant" and msg.get("tool_calls"):
+                blocks: list[dict] = []
+                if content:
+                    blocks.append({"type": "text", "text": str(content)})
+                for tc in msg.get("tool_calls") or []:
+                    fn = tc.get("function") or {}
+                    try:
+                        args = json.loads(fn.get("arguments") or "{}")
+                    except Exception:
+                        args = {}
+                    blocks.append({
+                        "type": "tool_use",
+                        "id": tc.get("id") or f"call_{len(blocks)}",
+                        "name": fn.get("name", ""),
+                        "input": args if isinstance(args, dict) else {},
+                    })
+                out.append({"role": "assistant", "content": blocks})
+                continue
+            if role == "tool":
+                out.append({"role": "user", "content": [{
+                    "type": "tool_result",
+                    "tool_use_id": msg.get("tool_call_id") or "",
+                    "content": str(content),
+                }]})
+                continue
+            if role in ("user", "assistant"):
+                out.append({"role": role, "content": str(content)})
+        return "\n\n".join(system_parts), out
+
+    @staticmethod
+    def _anthropic_tools(tools: list[dict] | None) -> list[dict] | None:
+        if not tools:
+            return None
+        converted: list[dict] = []
+        for tool in tools:
+            fn = (tool or {}).get("function") or {}
+            name = fn.get("name")
+            if not name:
+                continue
+            converted.append({
+                "name": name,
+                "description": fn.get("description", ""),
+                "input_schema": fn.get("parameters") or {"type": "object", "properties": {}},
+            })
+        return converted or None
+
+    def _chat_anthropic(
+        self,
+        messages: list[dict],
+        *,
+        temperature: float,
+        max_tokens: int,
+        tools: list[dict] | None,
+    ) -> dict | None:
+        """Native Anthropic /messages call, returned in our OpenAI-style shape."""
+        system, anth_messages = self._anthropic_messages(messages)
+        payload: dict = {
+            "model": self.model,
+            "messages": anth_messages,
+            "temperature": temperature,
+            "max_tokens": max_tokens,
+        }
+        if system:
+            payload["system"] = system
+        anth_tools = self._anthropic_tools(tools)
+        if anth_tools:
+            payload["tools"] = anth_tools
+        headers = {
+            "x-api-key": self.api_key or "",
+            "anthropic-version": "2023-06-01",
+            "Content-Type": "application/json",
+        }
+        try:
+            r = requests.post(
+                f"{self.base_url}/v1/messages",
+                json=payload,
+                headers=headers,
+                timeout=self.timeout,
+            )
+            r.raise_for_status()
+            data = r.json()
+        except Exception:
+            return None
+        text_parts: list[str] = []
+        tool_calls: list[dict] = []
+        for block in data.get("content") or []:
+            if block.get("type") == "text":
+                text_parts.append(block.get("text") or "")
+            elif block.get("type") == "tool_use":
+                tool_calls.append({
+                    "id": block.get("id") or f"call_{len(tool_calls)}",
+                    "type": "function",
+                    "function": {
+                        "name": block.get("name", ""),
+                        "arguments": json.dumps(block.get("input") or {}),
+                    },
+                })
+        message: dict = {"content": "\n".join(p for p in text_parts if p)}
+        if tool_calls:
+            message["tool_calls"] = tool_calls
+        return {"choices": [{"message": message}]}
 
     @staticmethod
     def parse_json(text: str | None) -> dict | None:
@@ -154,8 +335,279 @@ def fallback_llm(timeout: float = 60.0) -> "LLM | None":
         return None
     return LLM(
         api_key=key,
-        base_url=_env("PENTEST_LLM_FALLBACK_BASE_URL",
-                      default="http://localhost:11434/v1"),
-        model=_env("PENTEST_LLM_FALLBACK_MODEL", default="llama3.1"),
+        base_url=_env("PENTEST_LLM_FALLBACK_BASE_URL", default=DEFAULT_FALLBACK_BASE_URL),
+        model=_env("PENTEST_LLM_FALLBACK_MODEL", default=DEFAULT_FALLBACK_MODEL),
         timeout=timeout,
     )
+
+
+# --------------------------------------------------------------------------- #
+# Multi-engine router
+# --------------------------------------------------------------------------- #
+
+_ENGINE_DEFAULTS = {
+    "ollama": (DEFAULT_FALLBACK_BASE_URL, DEFAULT_FALLBACK_MODEL),
+    "lmstudio": ("http://localhost:1234/v1", "local-model"),
+    "deepseek": ("https://api.deepseek.com/v1", "deepseek-chat"),
+    "openrouter": ("https://openrouter.ai/api/v1", "openai/gpt-4o-mini"),
+}
+
+
+def _slug(value: str) -> str:
+    return re.sub(r"[^a-z0-9]+", "-", (value or "").strip().lower()).strip("-") or "engine"
+
+
+def _parse_engine_specs(raw: str | None) -> list[dict]:
+    """Parse ``PENTEST_LLM_ENGINES`` into normalized engine spec dicts.
+
+    Accepts either a JSON list (dicts or strings) or a compact list separated
+    by ``;``/``,`` where each item is ``name|base_url|model|api_key_env``.
+    Malformed entries are skipped — engine config must never break the agent.
+    """
+    if not raw:
+        return []
+    raw = raw.strip()
+    specs: list[dict] = []
+    try:
+        data = json.loads(raw)
+        if isinstance(data, dict):
+            data = [data]
+        if isinstance(data, list):
+            for item in data:
+                if isinstance(item, dict):
+                    specs.append(dict(item))
+                elif isinstance(item, str):
+                    parts = [p.strip() for p in re.split(r"[|:]", item) if p.strip()]
+                    if parts:
+                        specs.append({
+                            "name": parts[0],
+                            "base_url": parts[1] if len(parts) > 1 else None,
+                            "model": parts[2] if len(parts) > 2 else None,
+                            "api_key_env": parts[3] if len(parts) > 3 else None,
+                        })
+            return specs
+    except Exception:
+        pass
+
+    for chunk in re.split(r"[;,]", raw):
+        chunk = chunk.strip()
+        if not chunk:
+            continue
+        parts = [p.strip() for p in chunk.split("|")]
+        specs.append({
+            "name": parts[0] if parts else "",
+            "base_url": parts[1] if len(parts) > 1 else None,
+            "model": parts[2] if len(parts) > 2 else None,
+            "api_key_env": parts[3] if len(parts) > 3 else None,
+        })
+    return specs
+
+
+def extra_llms(timeout: float = 60.0) -> list[tuple[str, LLM]]:
+    """Build additional engines from ``PENTEST_LLM_ENGINES`` (env-only).
+
+    Each returned item is ``(name, LLM)``. Entries without a resolvable API key
+    are skipped so the router only carries engines that can actually run.
+    """
+    engines: list[tuple[str, LLM]] = []
+    for spec in _parse_engine_specs(os.environ.get("PENTEST_LLM_ENGINES")):
+        name = _slug(str(spec.get("name") or "engine"))
+        default_base, default_model = _ENGINE_DEFAULTS.get(name, (DEFAULT_BASE_URL, DEFAULT_MODEL))
+        api_key_env = str(spec.get("api_key_env") or f"PENTEST_LLM_ENGINE_{name.upper().replace('-', '_')}_API_KEY")
+        api_key = spec.get("api_key") or os.environ.get(api_key_env)
+        if not api_key:
+            continue
+        base_url = str(spec.get("base_url") or default_base).rstrip("/")
+        model = str(spec.get("model") or default_model)
+        engines.append((name, LLM(api_key=api_key, base_url=base_url, model=model, timeout=timeout)))
+    return engines
+
+
+class LLMRouter:
+    """Health-aware router over several OpenAI-compatible engines.
+
+    The router has the same fail-closed surface as ``LLM`` (``enabled``,
+    ``complete()``, ``chat()``), but spreads calls across the configured
+    engines and rotates around providers that error or stall. It deliberately
+    avoids naive A,B,A,B rotation: an engine that keeps failing is skipped
+    while healthier engines keep the agent moving.
+    """
+
+    def __init__(self, engines: list[LLM], names: list[str] | None = None) -> None:
+        self._entries = []
+        names = names or ["primary"] * len(engines)
+        for i, engine in enumerate(engines):
+            self._entries.append({
+                "name": _slug(names[i] if i < len(names) else f"engine-{i + 1}"),
+                "engine": engine,
+                "failures": 0,
+                "calls": 0,
+            })
+        self._active_pos = 0
+        self.events: list[dict] = []
+
+    @property
+    def engines(self) -> list[LLM]:
+        return [e["engine"] for e in self._entries]
+
+    @property
+    def enabled(self) -> bool:
+        return any(getattr(e["engine"], "enabled", False) for e in self._entries)
+
+    @property
+    def can_rotate(self) -> bool:
+        return sum(1 for e in self._entries if getattr(e["engine"], "enabled", False)) > 1
+
+    def _ordered_entries(self) -> list[tuple[int, dict]]:
+        return (
+            [(i, self._entries[i]) for i in range(self._active_pos, len(self._entries))]
+            + [(i, self._entries[i]) for i in range(0, self._active_pos)]
+        )
+
+    def _active_entry(self) -> dict | None:
+        enabled = [(i, e) for i, e in self._ordered_entries()
+                   if getattr(e["engine"], "enabled", False)]
+        if not enabled:
+            return None
+        healthy = [(i, e) for i, e in enabled if e["failures"] == 0]
+        if healthy:
+            return healthy[0][1]
+        return min(enabled, key=lambda item: (item[1]["failures"], item[1]["calls"]))[1]
+
+    @property
+    def model(self) -> str:
+        entry = self._active_entry()
+        return getattr(entry["engine"], "model", "multi-engine") if entry else "multi-engine"
+
+    @property
+    def base_url(self) -> str:
+        entry = self._active_entry()
+        return getattr(entry["engine"], "base_url", "") if entry else ""
+
+    @property
+    def active_name(self) -> str:
+        entry = self._active_entry()
+        return entry["name"] if entry else "none"
+
+    def rotate(self, reason: str = "manual") -> bool:
+        """Advance to the next enabled engine; return False when no alternative exists."""
+        if not self.can_rotate:
+            return False
+        for offset in range(1, len(self._entries) + 1):
+            idx = (self._active_pos + offset) % len(self._entries)
+            entry = self._entries[idx]
+            if getattr(entry["engine"], "enabled", False):
+                self._active_pos = idx
+                self.events.append({"event": "rotate", "reason": reason, "to": entry["name"]})
+                return True
+        return False
+
+    def _record_failure(self, entry: dict, reason: str) -> None:
+        entry["failures"] += 1
+        self.events.append({"event": "engine-failure", "engine": entry["name"], "reason": reason})
+
+    def _record_success(self, entry: dict) -> None:
+        entry["failures"] = 0
+        entry["calls"] += 1
+
+    def chat(
+        self,
+        messages: list[dict],
+        *,
+        temperature: float = 0.2,
+        max_tokens: int = 1200,
+        tools: list[dict] | None = None,
+    ) -> dict | None:
+        if not self.enabled:
+            return None
+        # Sticky health-aware routing: stay on the active healthy engine, and
+        # only move when it fails or the guard explicitly rotates. This avoids
+        # the naive A,B,A,B provider rotation ARTEX was criticized for.
+        for idx, entry in self._ordered_entries():
+            engine = entry["engine"]
+            if not getattr(engine, "enabled", False):
+                continue
+            try:
+                out = engine.chat(messages, temperature=temperature, max_tokens=max_tokens, tools=tools)
+            except Exception as exc:  # defensive: engine objects must never kill the loop
+                self._record_failure(entry, f"{type(exc).__name__}: {exc}")
+                continue
+            if out is None:
+                self._record_failure(entry, "unavailable-or-error")
+                continue
+            self._record_success(entry)
+            self._active_pos = idx
+            return out
+        return None
+
+    def complete(
+        self,
+        system: str,
+        user: str,
+        *,
+        temperature: float = 0.2,
+        max_tokens: int = 1200,
+    ) -> str | None:
+        if not self.enabled:
+            return None
+        out = self.chat(
+            [
+                {"role": "system", "content": system},
+                {"role": "user", "content": user},
+            ],
+            temperature=temperature,
+            max_tokens=max_tokens,
+        )
+        if not out:
+            return None
+        try:
+            return out["choices"][0]["message"]["content"]
+        except (KeyError, IndexError, TypeError):
+            return None
+
+    @staticmethod
+    def parse_json(text: str | None) -> dict | None:
+        return LLM.parse_json(text)
+
+    def status(self) -> dict:
+        """Report-facing engine health (no secrets)."""
+        active = self.active_name
+        return {
+            "mode": "multi-engine" if len(self._entries) > 1 else "single-engine",
+            "active": active,
+            "engines": [
+                {
+                    "name": e["name"],
+                    "model": getattr(e["engine"], "model", ""),
+                    "base_url": getattr(e["engine"], "base_url", ""),
+                    "enabled": bool(getattr(e["engine"], "enabled", False)),
+                    "failures": e["failures"],
+                    "calls": e["calls"],
+                    "active": e["name"] == active,
+                }
+                for e in self._entries
+            ],
+            "events": list(self.events),
+        }
+
+
+def configured_router(primary: LLM | None = None, timeout: float = 60.0) -> LLMRouter:
+    """Build the engine roster: primary, guard fallback, then env extras.
+
+    The returned router may contain one engine (ordinary single-LLM mode) or
+    several (multi-engine mode). Disabled engines are retained in status so the
+    report can show exactly what was configured without leaking keys.
+    """
+    engines: list[LLM] = []
+    names: list[str] = []
+    if primary is not None:
+        engines.append(primary)
+        names.append("primary")
+    fallback = fallback_llm(timeout=timeout)
+    if fallback is not None:
+        engines.append(fallback)
+        names.append("fallback")
+    for name, engine in extra_llms(timeout=timeout):
+        engines.append(engine)
+        names.append(name)
+    return LLMRouter(engines, names=names)

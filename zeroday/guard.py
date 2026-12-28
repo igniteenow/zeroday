@@ -73,12 +73,14 @@ class GuardRail:
     report renders for transparency.
     """
 
-    def __init__(self, mode: str = MODE_STANDARD, goal: str = "") -> None:
+    def __init__(self, mode: str = MODE_STANDARD, goal: str = "", max_rotations: int = 1) -> None:
         self.mode = mode if mode in MODES else MODE_STANDARD
         self.goal = goal
         self.level = 0
         self.refusals = 0
         self.rotated = False
+        self.rotations = 0
+        self.max_rotations = max(0, int(max_rotations))
         self.events: list[dict] = []
 
     # ------------------------------------------------------------ decisions
@@ -101,8 +103,9 @@ class GuardRail:
         step = LADDER[self.level - 1]
 
         if step == "rotate" and (self.mode != MODE_STRICT
-                                 or not has_fallback_llm or self.rotated):
-            # Rotation unavailable — escalate straight to autopilot.
+                                 or not has_fallback_llm
+                                 or self.rotations >= self.max_rotations):
+            # Rotation unavailable or exhausted — escalate straight to autopilot.
             self.level += 1
             step = "autopilot"
 
@@ -130,6 +133,7 @@ class GuardRail:
             )}
         if step == "rotate":
             self.rotated = True
+            self.rotations += 1
             return {"action": "rotate"}
         # autopilot
         return {"action": "autopilot"}
@@ -142,6 +146,8 @@ class GuardRail:
             "mode": self.mode,
             "refusals": self.refusals,
             "rotated_to_fallback": self.rotated,
+            "rotations": self.rotations,
+            "max_rotations": self.max_rotations,
             "escalated_to_autopilot": any(e["step"] == "autopilot" for e in self.events),
             "events": self.events,
         }

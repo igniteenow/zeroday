@@ -19,7 +19,7 @@ from urllib.parse import urlsplit
 
 from .agent import PentestAgent
 from .ai_attack import AIAgentAttack
-from .llm import LLM
+from .llm import LLM, configured_router
 from .report import to_html, to_json, to_markdown
 
 SEV_EMOJI = {"critical": "🔴", "high": "🟠", "medium": "🟡", "low": "🔵", "info": "⚪"}
@@ -101,8 +101,15 @@ def build_parser() -> argparse.ArgumentParser:
                         help="Disable auto-creating a skill from the top confirmed finding.")
     skills.add_argument("--list-skills", action="store_true",
                         help="List the available skills and exit.")
-    skills.add_argument("--verify-findings", action="store_true",
-                        help="Re-issue confirmed findings before reporting and downgrade any that fail to reproduce.")
+    skills.add_argument("--verify-findings", dest="verify_findings", action="store_true",
+                        default=True,
+                        help="Re-issue confirmed findings before reporting and downgrade any that fail to reproduce (default: on).")
+    skills.add_argument("--no-verify-findings", dest="verify_findings", action="store_false",
+                        help="Disable reproduce-before-report verification.")
+    skills.add_argument("--no-learning", dest="learning", action="store_false", default=True,
+                        help="Disable the learning engine (cross-engagement outcome memory).")
+    skills.add_argument("--no-research", dest="research", action="store_false", default=True,
+                        help="Disable the research engine (CVE lookups + technique research).")
     p.add_argument("--version", action="version", version="zeroday")
     return p
 
@@ -119,6 +126,24 @@ def _print_web_results(result: dict) -> None:
     for f in findings:
         print(f"\n[{f.severity.upper()}] {f.title}")
         print(f"  {f.endpoint}  ({f.confidence})")
+
+    # Decision transparency: bug-class coverage, research actions, chains.
+    info = result.get("info") or {}
+    matrix = ((info.get("coverage") or {}).get("bug_classes") or {})
+    summary = matrix.get("_summary") or {}
+    if summary:
+        print(f"\n=== Bug classes: {summary.get('tested', 0)}/{summary.get('classes', 0)} "
+              f"fully tested ({summary.get('pct', 0)}%) — "
+              f"{summary.get('unknown', 0)} partial/unknown (never assumed safe) ===")
+    chains = [f for f in findings if "chain-composition" in (f.tags or [])]
+    if chains:
+        print(f"=== Chains composed: {len(chains)} multi-bug attack path(s) ===")
+        for c in chains:
+            print(f"  🔗 [{c.severity.upper()}] {c.title.split('—')[0].strip()} ({c.confidence})")
+    research = (info.get("research") or {}).get("notes") or []
+    if research:
+        print(f"=== Research: {len(research)} lookup(s) "
+              f"({', '.join(sorted({n.get('trigger', '?') for n in research}))}) ===")
     print("\n=== Reports ===")
     for kind, path in result["paths"].items():
         print(f"  {kind}: {path}")
@@ -225,6 +250,10 @@ def main(argv: list[str] | None = None) -> int:
     if argv and argv[0] == "doctor":
         from .doctor import main as doctor_main
         return doctor_main(argv[1:])
+    # `zeroday dashboard <report.json>` renders a self-contained ARTEX-style dashboard.
+    if argv and argv[0] == "dashboard":
+        from .dashboard import main as dashboard_main
+        return dashboard_main(argv[1:])
     # `zeroday watch <target> ...` runs the 24/7 autonomous watch daemon.
     if argv and argv[0] == "watch":
         argv = ["--watch"] + argv[1:]
@@ -258,6 +287,13 @@ def main(argv: list[str] | None = None) -> int:
     llm = LLM(model=args.model, base_url=args.base_url)
     if args.llm_disable:
         llm = LLM(api_key="", model=args.model, base_url=args.base_url)
+    else:
+        # Carry every configured brain at once (primary + fallback + extras).
+        # The router rotates around dead providers; with one engine it is a
+        # transparent pass-through, so ordinary single-LLM setups are unchanged.
+        router = configured_router(llm, timeout=args.timeout)
+        if len(router.engines) > 1:
+            llm = router
     if args.llm_enable and not llm.enabled:
         print("[!] --llm requested but no PENTEST_LLM_API_KEY / OPENAI_API_KEY is set; "
               "falling back to deterministic mode.")
@@ -286,6 +322,8 @@ def main(argv: list[str] | None = None) -> int:
         skills_dir=args.skills_dir,
         auto_skill=not args.no_auto_skill,
         verify_findings=args.verify_findings,
+        enable_learning=args.learning,
+        enable_research=args.research,
     )
 
     if args.watch:

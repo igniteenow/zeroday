@@ -28,15 +28,17 @@ from urllib.parse import urlsplit
 
 from .attack import AttackContext, AttackEngine
 from .browser import Browser
-from .engine import DecisionEngine, ReasoningEngine
+from .engine import DecisionEngine, Hypothesis, ReasoningEngine
 from .enumeration import COMMON_PATHS, enumerate_endpoints
 from .findings import Finding, build_poc, sort_findings
 from .http_client import HttpClient
 from .knowledge import KnowledgeStore, normalize_endpoint
-from .llm import LLM
+from .learning import GENERIC_SIG, LearningEngine, stack_signature
+from .llm import LLM, LLMRouter
 from .raw_http import RawHTTP
 from .recon import recon
 from .report import to_html, to_json, to_markdown
+from .research import ResearchEngine
 from .session import Session
 from .skills import SkillLibrary
 from .toolchain import collect as collect_toolchain
@@ -89,7 +91,7 @@ class PentestAgent:
         verify_tls: bool = False,
         max_depth: int = 1,
         out_dir: str = ".",
-        llm: LLM | None = None,
+        llm: LLM | LLMRouter | None = None,
         use_toolchain: bool = True,
         scope_file: str | None = None,
         wordlist: str | None = None,
@@ -102,6 +104,8 @@ class PentestAgent:
         knowledge_db: str | None = None,
         auto_skill: bool = True,
         verify_findings: bool = False,
+        enable_learning: bool = True,
+        enable_research: bool = True,
     ) -> None:
         self.target = target
         self.client = HttpClient(target, rate_limit=rate_limit, timeout=timeout, verify_tls=verify_tls)
@@ -118,6 +122,8 @@ class PentestAgent:
         self.max_waves = max_waves
         self.auto_skill = auto_skill
         self.verify_findings = verify_findings
+        self.enable_learning = enable_learning
+        self.enable_research = enable_research
         self.browser: Browser | None = Browser(target) if enable_browser else None
         self.session: Session | None = None
         self.findings: list[Finding] = []
@@ -132,6 +138,12 @@ class PentestAgent:
             state_dir=skill_state_dir,
         )
         self.knowledge = KnowledgeStore(db_path=knowledge_db)
+        # Learning engine (cross-engagement memory) and research engine
+        # (knows how/when to look things up). Research is built lazily in
+        # research_phase() so --no-research costs nothing.
+        self.learning = LearningEngine(self.knowledge) if enable_learning else None
+        self.research: ResearchEngine | None = None
+        self._stack_sig = GENERIC_SIG
         self.info: dict = {
             "tech": [],
             "headers": {},
@@ -154,6 +166,11 @@ class PentestAgent:
         as tools rather than as a fixed batch.
         """
         self.recon_phase()
+        # Senior-hacker order: before attacking, research what this stack is
+        # already known to suffer from (fingerprint CVEs). Research is
+        # fail-closed — offline degrades to a note, never a failed run.
+        self._stack_sig = stack_signature(self.info, self.target)
+        self.research_phase()
         self.enumerate_phase()
         plan = self.plan_phase()
         self.attack_phase(plan)
@@ -168,8 +185,14 @@ class PentestAgent:
                 print(f"    [pivot] wave {wave}: no new findings — converged")
                 break
 
+        # Never assume safe: when waves confirm nothing, research deeper
+        # instead of writing a clean bill. Also research uncharted techniques
+        # for confirmed findings before chaining them.
+        self.post_research_phase()
+
         # Exploit chaining: take confirmed findings one authorized step further
-        # (bounded impact proofs) so the report demonstrates, not asserts.
+        # (bounded impact proofs), then compose multi-bug chains — the tiny
+        # bugs that, together, make the big one.
         self.chain_phase()
 
         return self.finalize()
@@ -231,6 +254,40 @@ class PentestAgent:
         except Exception as e:
             print(f"    [osint] skipped ({type(e).__name__})")
 
+    def research_phase(self) -> None:
+        """Research before attacking: known weaknesses of the fingerprinted stack.
+
+        The senior-hacker instinct codified — a versioned component has known
+        CVEs, and looking them up first is cheaper than rediscovering them
+        with payloads. Every trigger records WHY it fired (auditable, never
+        vibes). Fail-closed: offline research degrades to notes, not errors.
+        """
+        if not self.enable_research:
+            return
+        self._phase("research", "Research: known weaknesses of this stack")
+        self.research = ResearchEngine(knowledge=self.knowledge, skills=self.skills)
+        before = len(self.research.notes)
+        self.research.research_fingerprint(self.info.get("tech") or [])
+        for note in self.research.notes[before:]:
+            hits = f" — {len(note.hits)} hit(s)" if note.hits else ""
+            print(f"    [research:{note.trigger}] {note.query} ({note.status}){hits}")
+
+    def post_research_phase(self) -> None:
+        """Research after the waves: uncharted techniques + the empty-engagement rule.
+
+        'Never assume safe' made operational: an engagement that confirmed
+        nothing triggers MORE research (stack techniques, prior findings on
+        similar stacks), not a clean bill of health.
+        """
+        if not self.enable_research or self.research is None:
+            return
+        before = len(self.research.notes)
+        self.research.research_uncharted(self.findings)
+        self.research.research_when_empty(self.findings, self.info)
+        for note in self.research.notes[before:]:
+            hits = f" — {len(note.hits)} hit(s)" if note.hits else ""
+            print(f"    [research:{note.trigger}] {note.query} ({note.status}){hits}")
+
     def enumerate_phase(self) -> tuple[list[Finding], list[str], list[dict]]:
         """Endpoint enumeration + input-surface extraction + best-effort auth."""
         self._phase("enum", "Endpoint enumeration & input surface")
@@ -268,15 +325,49 @@ class PentestAgent:
         return enum_findings, endpoints, surface
 
     def plan_phase(self):
-        """Reasoning + decision: build hypotheses and emit an ordered attack plan."""
+        """Reasoning + decision: build hypotheses and emit an ordered attack plan.
+
+        The decision is informed by three memory streams before a single
+        request is planned: (1) research-derived hypotheses from the stack's
+        known CVEs, (2) learned per-module weights from past engagements on
+        this stack, (3) a warm-start recall of prior confirmed wins.
+        """
         self._phase("reason", "Reasoning: build target model & hypotheses")
         reasoner = ReasoningEngine(self.llm)
         reasoning = reasoner.analyze(self.info, self.target, prior=self.findings)
         hypotheses = reasoning["hypotheses"]
 
+        # Research becomes a hunt: CVE hits map to attack modules.
+        if self.research is not None:
+            known_classes = {h.attack_class for h in hypotheses}
+            for h in self.research.derive_hypotheses():
+                if h["attack_class"] in known_classes:
+                    continue
+                known_classes.add(h["attack_class"])
+                hypotheses.append(Hypothesis(
+                    attack_class=h["attack_class"],
+                    confidence=h.get("confidence", "medium"),
+                    rationale=h.get("rationale", ""),
+                    source="research",
+                ))
+
+        # Warm start: what has worked before (on this stack, or in general).
+        if self.learning is not None:
+            wins = self.learning.recall_wins(limit=3)
+            if wins:
+                self.info["warm_start"] = [
+                    {"title": w.get("title"), "technique": w.get("technique")}
+                    for w in wins]
+                print(f"    [learn] warm start: {len(wins)} prior confirmed win(s) recalled")
+
         self._phase("decide", "Decision: prioritize attack plan")
         decision = DecisionEngine()
-        plan = decision.plan(hypotheses, self.info)
+        learned = self.learning.module_weights(self._stack_sig) if self.learning else None
+        plan = decision.plan(hypotheses, self.info, learned_weights=learned)
+        if learned:
+            tuned = [f"{m}x{w}" for m, w in sorted(learned.items()) if w != 1.0]
+            if tuned:
+                print(f"    [learn] history-informed priorities: {', '.join(tuned[:6])}")
         self._store_trace(reasoning, hypotheses, plan, decision)
         return plan
 
@@ -295,20 +386,42 @@ class PentestAgent:
         A detection says 'injectable'; an impact proof says 'I used it and
         here is what the server did'. Chains fire at the same sink the
         detection used, with marker-canary success conditions only — nothing
-        destructive, nothing exfiltrated beyond a marker string.
+        destructive, nothing exfiltrated beyond a marker string. Impact proofs
+        that expose an internal version feed back into research (the tiny bug
+        points at the big one), and finally multi-bug compositions are drawn
+        over everything proven — one suspected link keeps the chain suspected.
         """
+        from .chain_graph import compose_chains
         from .chains import run_chains
         self._phase("chain", "Exploit chaining: authorized impact proofs")
         before = len(self.findings)
         impacts = run_chains(self.client, self.findings,
                              max_steps_per_finding=max_steps_per_finding)
         self.findings.extend(impacts)
+
+        # Impact → research: a version string pulled through a chain is ground
+        # truth for a targeted CVE lookup.
+        if self.research is not None and impacts:
+            n_before = len(self.research.notes)
+            self.research.research_impact_versions(impacts)
+            for note in self.research.notes[n_before:]:
+                hits = f" — {len(note.hits)} hit(s)" if note.hits else ""
+                print(f"    [research:{note.trigger}] {note.query} ({note.status}){hits}")
+
+        # Composition: chains of small proven findings into big attack paths.
+        composed = compose_chains(self.findings)
+        self.findings.extend(composed)
+        for c in composed:
+            print(f"    [chain] composed {c.title.split('—')[0].strip()} "
+                  f"({len([t for t in c.tags if t.startswith('chain:')])} links, "
+                  f"{c.confidence})")
+
         n = len(self.findings) - before
         if n:
-            print(f"    [chain] {n} impact proof(s) confirmed")
+            print(f"    [chain] {n} impact proof(s)/composition(s) confirmed")
         else:
             print("    [chain] no impact proven beyond detection")
-        return impacts
+        return impacts + composed
 
     def finalize(self) -> dict:
         """Dedupe, attach PoCs, write reports, and return the result dict."""
@@ -355,13 +468,37 @@ class PentestAgent:
             rec = self._module_ledger.setdefault(name, {"runs": 0, "findings": 0})
             rec["runs"] += 1
             rec["findings"] += n
+            # Attribute every finding to its producing module — the learning
+            # engine credits outcomes by this tag.
+            for f in findings:
+                if f"module:{name}" not in (f.tags or []):
+                    f.tags.append(f"module:{name}")
             sev = sum(1 for f in findings if f.severity in ("critical", "high"))
             if n:
                 print(f"    [{label}] {name}: {n} finding(s) ({sev} high/critical)")
             else:
                 print(f"    [{label}] {name}: no findings")
 
-        return engine.run(ctx, names=names, on_module=on_module)
+        result = engine.run(ctx, names=names, on_module=on_module)
+
+        # Coverage frontier / retry-once: a module that errored gets exactly one
+        # immediate retry. A recovery keeps its real findings; a permanent failure
+        # stays OUT of the finding list and is recorded as a stalled cell instead.
+        retried: list[str] = []
+        for name in list(engine.errors):
+            retried.append(name)
+            again = engine.run_module(name, ctx)
+            result.extend(again)
+            on_module(name, again)
+
+        for name in names:
+            rec = self._module_ledger.setdefault(name, {"runs": 0, "findings": 0})
+            rec["attempts"] = engine.attempts.get(name, rec["runs"])
+            rec["failed_attempts"] = engine.failed_attempts.get(name, 0)
+            rec["retried"] = name in retried
+            if name in engine.errors:
+                rec["error"] = engine.errors[name]
+        return result
 
     def run_modules(
         self,
@@ -452,39 +589,66 @@ class PentestAgent:
         """Prove nothing was missed: every registered module, run or not, why.
 
         The answer to 'did you miss anything?' is data, not vibes — each
-        registered attack module appears here either under ``run`` (with run
-        and finding counts) or under ``not_run`` with an explicit reason.
+        registered attack module appears here either under ``run`` (with run,
+        attempt, and finding counts) or under ``not_run`` with an explicit
+        reason. The ``frontier`` view is the ARTEX-style termination gate:
+        untested / tested / stalled cells, with stalled modules retried once
+        before they are allowed to settle.
         """
         from .attack import module_names
+        from .taxonomy import coverage_matrix
         run: dict[str, dict] = {}
+        frontier: dict[str, dict] = {}
         for n, rec in sorted(self._module_ledger.items()):
-            # Scoped negative facts (adopted from ARTEX's outcome-scoped facts):
-            # a module that ran and found nothing is recorded as a scoped
-            # "no_issue_found" against THIS engagement's surface — evidence
-            # that the class was tested, not silently skipped.
-            run[n] = {
-                **rec,
-                "outcome": "reported" if rec["findings"] else "no_issue_found",
+            failed = int(rec.get("failed_attempts") or 0)
+            findings = int(rec.get("findings") or 0)
+            stalled = bool(rec.get("error")) and findings == 0
+            outcome = "stalled" if stalled else ("reported" if findings else "no_issue_found")
+            run[n] = {**rec, "outcome": outcome}
+            frontier[n] = {
+                "state": "stalled" if stalled else "tested",
+                "attempts": int(rec.get("attempts") or rec.get("runs") or 0),
+                "failed_attempts": failed,
+                "findings": findings,
+                "outcome": outcome,
             }
+            if rec.get("error"):
+                frontier[n]["error"] = rec["error"]
         not_run: list[dict] = []
         for name in module_names():
             if name in run:
                 continue
             if name == "race_condition" and self.enable_race is False:
                 reason = "disabled via --no-race"
+                state = "not_applicable"
             elif name == "smuggling" and self.enable_smuggling is False:
                 reason = "disabled via --no-smuggling"
+                state = "not_applicable"
             elif name in ("dom_xss", "client_secrets", "client_redirect") \
                     and self.enable_browser is False:
                 reason = "browser disabled via --no-browser"
+                state = "not_applicable"
             else:
                 reason = "not executed this engagement"
+                state = "untested"
             not_run.append({"module": name, "reason": reason})
+            frontier[name] = {"state": state, "reason": reason, "attempts": 0,
+                              "failed_attempts": 0, "findings": 0,
+                              "outcome": "not_applicable" if state == "not_applicable" else "untested"}
         return {
             "modules_registered": len(module_names()),
             "modules_run": len(run),
             "run": run,
             "not_run": not_run,
+            "frontier": frontier,
+            "bug_classes": coverage_matrix(
+                self._module_ledger,
+                enable_browser=self.enable_browser,
+                enable_race=self.enable_race,
+                enable_smuggling=self.enable_smuggling,
+            ),
+            "untested_cells": sum(1 for c in frontier.values() if c["state"] == "untested"),
+            "stalled_cells": sum(1 for c in frontier.values() if c["state"] == "stalled"),
             "endpoints_enumerated": len(self.info.get("endpoints") or []),
             "surface_inputs": len(self.info.get("surface") or []),
         }
@@ -496,6 +660,11 @@ class PentestAgent:
         # Coverage ledger: the report must be able to show what ran and what
         # was skipped (and why) — 'no gaps' is a claim we have to prove.
         self.info["coverage"] = self.coverage_ledger()
+        # Engine transparency: when running multi-engine, record each engine's
+        # health/rotation state (names/models/base_urls only — never keys).
+        status = getattr(self.llm, "status", None)
+        if callable(status):
+            self.info["llm_engines"] = status()
         # Every finding carries a reproducible PoC: generate one from evidence
         # when the module didn't supply its own.
         for f in self.findings:
@@ -510,6 +679,16 @@ class PentestAgent:
         # Persist to the durable knowledge store (cross-run memory) and, when
         # enabled, auto-create skills from the most valuable new techniques.
         self._learn()
+
+        # Learning + research transparency: the report shows what the agent
+        # knew coming in, what it looked up, and what it learned this run.
+        if self.learning is not None:
+            try:
+                self.info["learning"] = self.learning.stats(self._stack_sig)
+            except Exception:
+                pass
+        if self.research is not None:
+            self.info["research"] = self.research.summary()
 
         os.makedirs(self.out_dir, exist_ok=True)
         stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
@@ -562,6 +741,17 @@ class PentestAgent:
                 self.info["memory_compaction"] = pruned
         except Exception:
             pass
+
+        # Learning engine: record every module's outcome for this stack so the
+        # next engagement plans smarter (what worked / what found nothing).
+        if self.learning is not None:
+            try:
+                rows = self.learning.record_engagement(
+                    self._stack_sig, self._module_ledger, self.findings,
+                    target=self.target)
+                self.info["learning_recorded"] = rows
+            except Exception:
+                pass
 
         if not self.auto_skill:
             return
@@ -620,7 +810,8 @@ class PentestAgent:
         """
         import requests as _requests
 
-        confirmed = [f for f in self.findings if f.confidence == "confirmed"]
+        confirmed = [f for f in self.findings
+                     if f.confidence == "confirmed" and "single-use" not in (f.tags or [])]
         checked = 0
         downgraded = 0
         for f in confirmed[:max_checks]:
@@ -628,9 +819,16 @@ class PentestAgent:
             if ev is None or not ev.url or not ev.method or ev.method == "INTERNAL":
                 continue
             try:
+                headers = dict(ev.request_headers or {})
+                if ev.request_body and not any(k.lower() == "content-type" for k in headers):
+                    try:
+                        json.loads(ev.request_body)
+                        headers["Content-Type"] = "application/json"
+                    except Exception:
+                        pass
                 r = _requests.request(
                     ev.method, ev.url,
-                    headers=ev.request_headers or None,
+                    headers=headers or None,
                     data=ev.request_body,
                     timeout=min(self.client.timeout, 8.0),
                     verify=self.client.verify_tls,

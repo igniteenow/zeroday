@@ -33,7 +33,13 @@ TOOL_GROUPS: dict[str, list[str]] = {
 }
 
 LLM_VARS = [
-    "PENTEST_LLM_API_KEY", "PENTEST_LLM_BASE_URL", "PENTEST_LLM_MODEL",
+    "PENTEST_LLM_PROVIDER", "PENTEST_LLM_API_KEY", "PENTEST_LLM_BASE_URL",
+    "PENTEST_LLM_MODEL", "PENTEST_LLM_ENGINES",
+    "PENTEST_LLM_DEEPSEEK_API_KEY", "DEEPSEEK_API_KEY",
+    "PENTEST_LLM_OPENROUTER_API_KEY", "OPENROUTER_API_KEY",
+    "PENTEST_LLM_KIMI_API_KEY", "MOONSHOT_API_KEY", "KIMI_API_KEY",
+    "PENTEST_LLM_OLLAMA_API_KEY", "OLLAMA_API_KEY",
+    "PENTEST_LLM_ANTHROPIC_API_KEY", "ANTHROPIC_API_KEY", "CLAUDE_API_KEY",
     "PENTEST_LLM_FALLBACK_API_KEY", "PENTEST_LLM_FALLBACK_BASE_URL",
     "PENTEST_LLM_FALLBACK_MODEL", "PENTEST_GUARD", "OPENAI_API_KEY",
 ]
@@ -60,6 +66,8 @@ def run_checks() -> dict:
         t for group in tools.values() for t, ok in group.items() if ok)
 
     llm = {v: bool(os.environ.get(v)) for v in LLM_VARS}
+    for var in sorted(v for v in os.environ if v.startswith("PENTEST_LLM_ENGINE_")):
+        llm[var] = bool(os.environ.get(var))
 
     state_dirs = [
         _check_writable(Path.home() / ".zeroday"),

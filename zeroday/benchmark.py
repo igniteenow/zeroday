@@ -107,6 +107,22 @@ CHALLENGE_SIGNATURES: dict[str, dict] = {
     "jwtUnsignedChallenge": {"patterns": [r"alg=none|alg none|unsigned jwt|none accepted"], "note": "Unsigned JWT (alg:none)"},
     "jwtForgedChallenge": {"patterns": [r"algorithm confusion|rs256|hs256|forged.*jwt|jwt.*confusion"], "note": "Forged signed JWT (alg confusion)"},
     "weakPasswordChallenge": {"patterns": [r"weak password|password strength"], "note": "Weak password policy"},
+    "registerAdminChallenge": {
+        "patterns": [r"mass assignment", r"role[\"']?\s*[:=]\s*[\"']?admin", r"admin registration"],
+        "note": "Admin registration via mass assignment",
+    },
+    "emptyUserRegistration": {
+        "patterns": [r"empty user registration|empty email.*password|empty registration"],
+        "note": "Empty user registration accepted",
+    },
+    "passwordRepeatChallenge": {
+        "patterns": [r"password repeat|repetitive registration|passwordRepeat"],
+        "note": "Password repeat mismatch accepted",
+    },
+    "nullByteChallenge": {
+        "patterns": [r"%2500", r"poison null byte", r"\.bak%2500"],
+        "note": "Poison null byte file access",
+    },
     # --- Sensitive Data Exposure / Disclosures ---------------------------
     "directoryListingChallenge": {"patterns": [r"directory listing|ftp|confidential document"], "note": "Directory listing exposes files"},
     "emailLeakChallenge": {"patterns": [r"email leak"], "note": "Email disclosed in error"},

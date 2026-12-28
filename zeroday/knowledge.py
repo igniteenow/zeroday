@@ -91,6 +91,8 @@ def _migrate(conn: sqlite3.Connection) -> None:
     The importance index is created HERE, not in SCHEMA: an old database has
     no ``importance`` column until this migration runs, so indexing it in the
     initial executescript would crash on pre-existing stores (caught live).
+    The same rule applies to the learning/research tables below — new tables
+    and their indexes are created in the migration, never assumed by SCHEMA.
     """
     cols = {r[1] for r in conn.execute("PRAGMA table_info(findings)")}
     if "importance" not in cols:
@@ -99,6 +101,31 @@ def _migrate(conn: sqlite3.Connection) -> None:
         conn.execute("ALTER TABLE findings ADD COLUMN hits INTEGER NOT NULL DEFAULT 1")
     conn.execute(
         "CREATE INDEX IF NOT EXISTS idx_findings_importance ON findings(importance DESC)")
+    # Learning engine: per-module outcomes keyed by stack signature. This is
+    # how zeroday gets measurably better with time — every engagement leaves
+    # behind what worked, what found nothing, and what stalled, per stack.
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS outcomes (
+            id          INTEGER PRIMARY KEY AUTOINCREMENT,
+            stack_sig   TEXT NOT NULL,
+            module      TEXT NOT NULL,
+            target      TEXT NOT NULL,
+            attempts    INTEGER NOT NULL DEFAULT 0,
+            confirmed   INTEGER NOT NULL DEFAULT 0,
+            suspected   INTEGER NOT NULL DEFAULT 0,
+            stalled     INTEGER NOT NULL DEFAULT 0,
+            run_at      REAL NOT NULL
+        )""")
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_outcomes_stack ON outcomes(stack_sig, module)")
+    # Research cache: CVE/technique lookups are expensive and rate-limited —
+    # cache them so repeat engagements against the same stack are instant.
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS research_cache (
+            key         TEXT PRIMARY KEY,
+            payload     TEXT NOT NULL,
+            created_at  REAL NOT NULL
+        )""")
     conn.commit()
 
 
@@ -175,6 +202,57 @@ class KnowledgeStore:
             "ON CONFLICT(name) DO UPDATE SET last_used = excluded.last_used, "
             "description = COALESCE(excluded.description, description)",
             (name, description, json.dumps(tags or []), now, now),
+        )
+        self._conn.commit()
+
+    # ------------------------------------------------------------- learning
+
+    def record_outcome(self, stack_sig: str, module: str, target: str,
+                       attempts: int = 0, confirmed: int = 0,
+                       suspected: int = 0, stalled: int = 0) -> None:
+        """Record one engagement's outcome for one module on one stack.
+
+        The learning engine's raw material: over time these rows answer
+        'what works against a stack like this?' with data, not vibes.
+        """
+        self._conn.execute(
+            "INSERT INTO outcomes (stack_sig, module, target, attempts, "
+            "confirmed, suspected, stalled, run_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (stack_sig, module, target, int(attempts), int(confirmed),
+             int(suspected), int(stalled), time.time()),
+        )
+        self._conn.commit()
+
+    def outcome_rates(self, stack_sig: str) -> list[dict]:
+        """Aggregate per-module outcomes for a stack signature."""
+        return [dict(r) for r in self._conn.execute(
+            "SELECT module, COUNT(*) AS engagements, SUM(attempts) AS attempts, "
+            "SUM(confirmed) AS confirmed, SUM(suspected) AS suspected, "
+            "SUM(stalled) AS stalled "
+            "FROM outcomes WHERE stack_sig = ? GROUP BY module",
+            (stack_sig,),
+        ).fetchall()]
+
+    # ------------------------------------------------------- research cache
+
+    def research_cache_get(self, key: str, max_age_s: float = 7 * 86400.0) -> dict | None:
+        """Return a cached research payload, or None when stale/missing."""
+        row = self._conn.execute(
+            "SELECT payload, created_at FROM research_cache WHERE key = ?", (key,),
+        ).fetchone()
+        if not row or (time.time() - row["created_at"]) > max_age_s:
+            return None
+        try:
+            return json.loads(row["payload"])
+        except Exception:
+            return None
+
+    def research_cache_put(self, key: str, payload: dict) -> None:
+        self._conn.execute(
+            "INSERT INTO research_cache (key, payload, created_at) VALUES (?, ?, ?) "
+            "ON CONFLICT(key) DO UPDATE SET payload = excluded.payload, "
+            "created_at = excluded.created_at",
+            (key, json.dumps(payload), time.time()),
         )
         self._conn.commit()
 
