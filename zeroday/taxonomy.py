@@ -32,7 +32,7 @@ TAXONOMY: dict[str, tuple[str, list[str]]] = {
         "prototype_pollution",
     ]),
     "xss": ("Cross-Site Scripting (reflected/DOM/client)", [
-        "reflected_xss", "dom_xss",
+        "reflected_xss", "dom_xss", "stored_xss",
     ]),
     "access_control": ("Broken Access Control (IDOR/admin/CORS/CSRF/redirect)", [
         "idor", "idor_auth", "admin_access", "cors", "csrf",
@@ -42,7 +42,7 @@ TAXONOMY: dict[str, tuple[str, list[str]]] = {
         "path_traversal", "file_upload_rce",
     ]),
     "auth": ("Authentication (default creds/weak policy/JWT)", [
-        "default_credentials", "broken_authentication", "jwt",
+        "default_credentials", "broken_authentication", "registration_abuse", "password_reset", "jwt",
     ]),
     "crypto": ("Cryptography (TLS/secrets exposure)", [
         "tls_config", "client_secrets",
@@ -62,7 +62,7 @@ TAXONOMY: dict[str, tuple[str, list[str]]] = {
         "ssrf",
     ]),
     "business_logic": ("Business Logic (price tampering/race conditions)", [
-        "logic_flaws", "race_condition",
+        "logic_flaws", "business_logic", "race_condition",
     ]),
     "api": ("API Security (GraphQL/excessive data)", [
         "graphql", "sensitive_data",

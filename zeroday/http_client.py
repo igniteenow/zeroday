@@ -220,6 +220,15 @@ class HttpClient:
     def options(self, url: str, **kw: Any) -> requests.Response | None:
         return self.request("OPTIONS", url, **kw)
 
+    def put(self, url: str, **kw: Any) -> requests.Response | None:
+        return self.request("PUT", url, **kw)
+
+    def patch(self, url: str, **kw: Any) -> requests.Response | None:
+        return self.request("PATCH", url, **kw)
+
+    def delete(self, url: str, **kw: Any) -> requests.Response | None:
+        return self.request("DELETE", url, **kw)
+
     def follow_same_origin(self, url: str, max_hops: int = 5) -> requests.Response | None:
         """Follow redirects manually, refusing to leave the target origin."""
         target = urlsplit(self.base_url)

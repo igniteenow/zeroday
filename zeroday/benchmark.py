@@ -152,6 +152,47 @@ CHALLENGE_SIGNATURES: dict[str, dict] = {
     # --- Unvalidated Redirects -------------------------------------------
     "redirectChallenge": {"patterns": [r"open redirect|allowlist bypass"], "note": "Open redirect (allowlist bypass)"},
     "redirectCryptoCurrencyChallenge": {"patterns": [r"open redirect|outdated allowlist"], "note": "Open redirect (crypto)"},
+    # --- Business logic (the senior-human layer) ------------------------------
+    "negativeOrderChallenge": {
+        "patterns": [r"negative quantity|payback|negative.*(?:total|order)"],
+        "note": "Negative quantity inverts the order total",
+    },
+    "forgedCouponChallenge": {
+        "patterns": [r"forged coupon"],
+        "note": "Forged coupon (unsigned coupon scheme, Z85)",
+    },
+    "forgedReviewChallenge": {
+        "patterns": [r"forged review"],
+        "note": "Review posted/edited as another user",
+    },
+    "freeDeluxeChallenge": {
+        "patterns": [r"deluxe fraud|deluxe.*fake|fake payment"],
+        "note": "Free deluxe membership via unvalidated paymentMode",
+    },
+    "basketManipulateChallenge": {
+        "patterns": [r"manipulate basket|duplicate basketid|basket.*smuggl"],
+        "note": "Item smuggled into a foreign basket (duplicate BasketId)",
+    },
+    "productTamperingChallenge": {
+        "patterns": [r"product tampering"],
+        "note": "Product data modified via API",
+    },
+    "storedXssChallenge": {
+        "patterns": [r"stored xss|second-order"],
+        "note": "Second-order stored XSS via review/feedback",
+    },
+    "duplicateRegistrationChallenge": {
+        "patterns": [r"repetitive registration|duplicate.*(?:email|account)"],
+        "note": "Duplicate email registration accepted",
+    },
+    "resetAnyAnswerChallenge": {
+        "patterns": [r"password reset accepts any answer|reset.*any answer"],
+        "note": "Password reset accepts any security answer",
+    },
+    "resetCommonAnswerChallenge": {
+        "patterns": [r"reset via common security answer|common security answer"],
+        "note": "Account takeover via common security answer",
+    },
 }
 
 

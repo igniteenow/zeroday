@@ -50,12 +50,14 @@ def test_disabled_flags_mark_not_applicable():
               if n != "dom_xss"}
     matrix = coverage_matrix(ledger, enable_browser=False)
     assert matrix["xss"]["state"] == "tested"
-    assert matrix["xss"]["modules"] == 1  # dom_xss excluded from applicable
+    # dom_xss excluded from applicable; reflected_xss + stored_xss remain
+    # (stored_xss plants canaries over HTTP — no browser required).
+    assert matrix["xss"]["modules"] == 2
 
     # With BOTH xss modules unrun and the browser disabled, the class is
     # honestly untested — dom_xss does not count against it.
     ledger2 = {n: {"runs": 1, "findings": 0} for n in module_names()
-               if n not in ("dom_xss", "reflected_xss")}
+               if n not in ("dom_xss", "reflected_xss", "stored_xss")}
     matrix2 = coverage_matrix(ledger2, enable_browser=False)
     assert matrix2["xss"]["state"] == "untested"
 
