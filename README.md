@@ -23,15 +23,34 @@ reported as **UNKNOWN, never as safe**.
 git clone https://github.com/igniteenow/zeroday.git
 cd zeroday
 
-# install (recommended: uv — https://docs.astral.sh/uv/)
-uv venv && uv pip install -e .
+# one-command install (finds Python, creates the venv, installs, verifies)
+./install.sh        # Windows: powershell -ExecutionPolicy Bypass -File install.ps1
 
-# sanity: environment self-check
-uv run zeroday doctor
+# then just run the agent — no flags, no commands:
+.venv/bin/zeroday   # Windows: .venv\Scripts\zeroday.exe
+```
 
-# prove it end-to-end against the bundled intentionally-vulnerable demo app
-uv run python demo/app.py 5001 &          # serves http://127.0.0.1:5001
-uv run zeroday http://127.0.0.1:5001 --depth 1 --out ./reports
+A bare `zeroday` is a chat, not an error. The **first run** asks three
+questions (agent name, persona, optional LLM brain), saves them to
+`~/.zeroday/config.json`, and from then on you talk in plain words:
+
+```
+what are we hunting? (target URL) http://127.0.0.1:3000
+nightwatch> start hunting, focus on injection
+nightwatch> show me what you found
+nightwatch> stop
+```
+
+Prefer flags? Everything is still there: `zeroday <target>` (one-shot
+pipeline), `zeroday <target> --focus injection` (deep-target one class),
+`zeroday --interactive <target>` (chat with a preloaded target),
+`zeroday doctor` (environment self-check).
+
+Prove it end-to-end against the bundled intentionally-vulnerable demo app:
+
+```bash
+.venv/bin/python demo/app.py 5001 &          # serves http://127.0.0.1:5001
+.venv/bin/zeroday http://127.0.0.1:5001 --depth 1 --out ./reports
 
 # open the report
 #   reports/zeroday-<timestamp>.dashboard.html — filterable ARTEX-style dashboard
@@ -67,25 +86,38 @@ the host's native shell on every OS. The CI matrix in
 `docs/ci/tests.yml` (template — move to `.github/workflows/` once the token has `workflow` scope) runs the full test suite + `zeroday doctor` on
 all three operating systems on every push.
 
+**One-command install** — clone, run the installer, hunt. It finds your
+Python 3.10+, creates the virtualenv, installs zeroday into it, and verifies
+the result with `zeroday doctor`:
+
 ```bash
+git clone https://github.com/igniteenow/zeroday.git
 cd zeroday
 
-# editable install into a project venv (recommended)
-uv venv && uv pip install -e .
+# Linux / macOS / git-bash
+./install.sh
 
-# or a plain pip install into your active environment
-pip install -e .
+# Windows PowerShell
+powershell -ExecutionPolicy Bypass -File install.ps1
+```
 
-# or run straight from a checkout, no install at all
-uv run zeroday --version
+Manual equivalents if you prefer them:
 
-# environment self-check (tools, LLM config, writable state dirs)
-zeroday doctor
+```bash
+uv venv && uv pip install -e .      # uv
+python -m venv .venv && .venv/bin/pip install -e .   # plain pip (Scripts\ on Windows)
+```
+
+Verify with `zeroday doctor` — it checks tools, LLM config, and writable
+state directories. Then just run the agent with no arguments:
+
+```bash
+.venv/bin/zeroday        # .venv\Scripts\zeroday.exe on Windows
 ```
 
 Cross-platform notes: on Windows the venv interpreter is
-`.venv\Scripts\python.exe` (`.venv/bin/python` on macOS/Linux), but `uv run` and
-the `zeroday` console script behave identically on all three OSes. The
+`.venv\Scripts\python.exe` (`.venv/bin/python` on macOS/Linux), but the
+`zeroday` console script behaves identically on all three OSes. The
 external toolchain (`nmap`/`nuclei`/`ffuf`/`whatweb`) is auto-detected on your
 `PATH` and skipped when absent, so the native scanners run everywhere even with
 no extra tools installed.

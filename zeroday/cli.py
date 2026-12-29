@@ -244,7 +244,7 @@ def _run_audit(args) -> int:
     return 0
 
 
-def main(argv: list[str] | None = None) -> int:
+def _main_impl(argv: list[str] | None = None) -> int:
     if argv is None:
         argv = sys.argv[1:]
     else:
@@ -269,6 +269,13 @@ def main(argv: list[str] | None = None) -> int:
 
     args = build_parser().parse_args(argv)
 
+    # Identity: first run configures the agent once (name, persona, brain);
+    # every later run just loads it. Non-interactive callers get defaults.
+    from .config import (apply_llm_config, is_first_run, load_config,
+                         run_first_run_wizard)
+    cfg = run_first_run_wizard() if is_first_run() else load_config()
+    apply_llm_config(cfg)
+
     # Skills: build the library early so `--list-skills` and `--skill` work.
     from .skills import SkillLibrary
     skills = SkillLibrary(skills_dirs=[args.skills_dir] if args.skills_dir else None)
@@ -285,7 +292,25 @@ def main(argv: list[str] | None = None) -> int:
         return _run_audit(args)
 
     if not args.target:
-        build_parser().error("a target URL is required (or use --list-skills)")
+        if not sys.stdin.isatty():
+            build_parser().error("a target URL is required (or use --list-skills)")
+        # Chat-first: a bare `zeroday` IS the agent — not an error. Ask what
+        # to hunt, then drop into the interactive shell where the user talks
+        # in natural language ("start hunting", "stop") rather than flags.
+        args.interactive = True
+        name = cfg.get("agent_name") or "zeroday"
+        print(f"[*] {name} — autonomous pentest agent "
+              f"(talk to me in plain words; /help for commands)")
+        while not args.target:
+            try:
+                entered = input("  what are we hunting? (target URL) ").strip()
+            except (EOFError, KeyboardInterrupt):
+                print()
+                return 0
+            try:
+                args.target = _validate_target(entered)
+            except Exception as e:
+                print(f"  {e} — try again (e.g. http://127.0.0.1:3000)")
 
     print(f"[*] Target: {args.target}")
     print("[*] Authorized targets only. Every finding records its request/response.")
@@ -364,7 +389,8 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.interactive:
         from .agent_shell import AgentShell
-        shell = AgentShell(agent, llm, guard_mode=args.guard)
+        shell = AgentShell(agent, llm, guard_mode=args.guard,
+                           agent_name=cfg.get("agent_name") or "zeroday")
         return shell.repl(initial_goal=args.goal)
 
     mode = "LLM-augmented" if llm.enabled else "deterministic (no LLM)"
@@ -393,6 +419,43 @@ def main(argv: list[str] | None = None) -> int:
     result = agent.run()
     _print_web_results(result)
     return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    """Entry point with the top-level error contract.
+
+    An agent that dies with a traceback looks broken even when it isn't.
+    Every unexpected failure lands here: the details go to
+    ``~/.zeroday/logs/errors.log``, the user gets one clean line, and
+    ``ZERODAY_DEBUG=1`` re-raises for developers. argparse's own SystemExit
+    (usage errors, --help) passes straight through.
+    """
+    try:
+        return _main_impl(argv)
+    except KeyboardInterrupt:
+        print("\n[!] interrupted")
+        return 130
+    except SystemExit:
+        raise
+    except Exception as e:
+        import os
+        import time
+        import traceback
+        from pathlib import Path
+        log_file = Path.home() / ".zeroday" / "logs" / "errors.log"
+        try:
+            log_file.parent.mkdir(parents=True, exist_ok=True)
+            with open(log_file, "a", encoding="utf-8") as fh:
+                fh.write(f"\n=== {time.strftime('%Y-%m-%d %H:%M:%S')} ===\n")
+                traceback.print_exc(file=fh)
+        except OSError:
+            pass
+        if os.environ.get("ZERODAY_DEBUG"):
+            raise
+        print(f"[!] zeroday hit an unexpected error: {type(e).__name__}: {e}")
+        print(f"    details logged to {log_file} "
+              f"(set ZERODAY_DEBUG=1 to raise instead)")
+        return 1
 
 
 if __name__ == "__main__":

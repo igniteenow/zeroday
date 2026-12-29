@@ -1136,9 +1136,10 @@ class AgentShell:
     """A persistent, steerable agent session (REPL)."""
 
     def __init__(self, agent: PentestAgent, llm: LLM | LLMRouter | None = None,
-                 guard_mode: str | None = None) -> None:
+                 guard_mode: str | None = None, agent_name: str = "zeroday") -> None:
         self.agent = agent
         self.llm = llm
+        self.name = agent_name or "zeroday"
         self.loop = AgentLoop(agent, llm, guard_mode=guard_mode)
         self.executor = self.loop.executor
 
@@ -1150,12 +1151,17 @@ class AgentShell:
             self._run_goal(initial_goal)
         while True:
             try:
-                line = input("zeroday> ").strip()
+                line = input(f"{self.name}> ").strip()
             except (EOFError, KeyboardInterrupt):
                 print()
                 return 0
             if not line:
                 continue
+            # Natural-language stop: the user talks to an agent, not a parser.
+            if line.lower() in ("stop", "stop working", "stop hunting",
+                                "quit", "exit", "bye", "that's all", "thats all"):
+                print(f"  {self.name} standing down.")
+                return 0
             if line.startswith("/"):
                 cmd, _, rest = line.partition(" ")
                 cmd = cmd.lower()

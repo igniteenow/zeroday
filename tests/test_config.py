@@ -1,0 +1,128 @@
+"""Tests for first-run configuration (zeroday/config.py) and the CLI error guard."""
+
+from __future__ import annotations
+
+import json
+import os
+
+import pytest
+
+import zeroday.config as config
+
+
+@pytest.fixture
+def cfg_env(tmp_path, monkeypatch):
+    """Redirect the config/soul paths into a temp dir."""
+    cfg = tmp_path / "config.json"
+    soul = tmp_path / "SOUL.md"
+    monkeypatch.setattr(config, "CONFIG_DIR", tmp_path)
+    monkeypatch.setattr(config, "CONFIG_PATH", cfg)
+    monkeypatch.setattr(config, "SOUL_PATH", soul)
+    return tmp_path
+
+
+def test_first_run_detected_only_without_config(cfg_env):
+    assert config.is_first_run() is True
+    config.save_config(config.load_config())
+    assert config.is_first_run() is False
+
+
+def test_load_config_defaults_on_missing_and_corrupt(cfg_env):
+    cfg = config.load_config()
+    assert cfg["agent_name"] == "zeroday"
+    assert cfg["provider"] == ""
+
+    config.CONFIG_PATH.write_text("{not json", encoding="utf-8")
+    cfg2 = config.load_config()  # corrupt file must degrade, never raise
+    assert cfg2["agent_name"] == "zeroday"
+
+
+def test_config_roundtrip_preserves_identity(cfg_env):
+    cfg = config.load_config()
+    cfg.update(agent_name="nightwatch", persona="calm and thorough",
+               provider="openai", model="gpt-4o-mini")
+    config.save_config(cfg)
+    back = config.load_config()
+    assert back["agent_name"] == "nightwatch"
+    assert back["persona"] == "calm and thorough"
+    assert back["provider"] == "openai"
+
+
+def test_wizard_non_tty_writes_defaults(cfg_env, monkeypatch):
+    monkeypatch.setattr("sys.stdin.isatty", lambda: False)
+    cfg = config.run_first_run_wizard()
+    assert cfg["agent_name"] == "zeroday"
+    assert config.CONFIG_PATH.exists()
+
+
+def test_soul_layering_is_idempotent(cfg_env):
+    config._layer_soul("nightwatch", "calm and thorough")
+    config._layer_soul("nightwatch", "calm and thorough")
+    text = config.SOUL_PATH.read_text(encoding="utf-8")
+    assert text.count("Operator identity (first-run setup)") == 1
+    assert "nightwatch" in text and "calm and thorough" in text
+
+
+def test_soul_layering_preserves_existing_content(cfg_env):
+    config.SOUL_PATH.write_text("my custom rules", encoding="utf-8")
+    config._layer_soul("nightwatch", "persona")
+    text = config.SOUL_PATH.read_text(encoding="utf-8")
+    assert "my custom rules" in text
+    config._layer_soul("nightwatch2", "persona2")
+    text2 = config.SOUL_PATH.read_text(encoding="utf-8")
+    assert "my custom rules" in text2 and "nightwatch2" in text2
+    assert "nightwatch." not in text2  # old wizard block replaced, not stacked
+
+
+def test_apply_llm_config_never_overrides_explicit_env():
+    # NOTE: plain os.environ with try/finally — monkeypatch.delenv would
+    # *record* the setdefault'ed value and restore it at teardown (verified
+    # live), leaking it into later tests.
+    keys = ("PENTEST_LLM_PROVIDER", "PENTEST_LLM_MODEL", "PENTEST_LLM_BASE_URL")
+    saved = {k: os.environ.get(k) for k in keys}
+    try:
+        os.environ["PENTEST_LLM_PROVIDER"] = "anthropic"
+        os.environ.pop("PENTEST_LLM_MODEL", None)
+        config.apply_llm_config({"provider": "openai", "model": "m1", "base_url": ""})
+        assert os.environ["PENTEST_LLM_PROVIDER"] == "anthropic"  # env wins
+        assert os.environ["PENTEST_LLM_MODEL"] == "m1"            # config fills gaps
+    finally:
+        for k, v in saved.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+
+
+# --------------------------------------------------------------------------
+# CLI error guard
+# --------------------------------------------------------------------------
+
+def test_main_guard_turns_crashes_into_clean_errors(tmp_path, monkeypatch, capsys):
+    from zeroday import cli
+    monkeypatch.setattr(cli, "_main_impl",
+                        lambda argv=None: 1 / 0)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setattr("pathlib.Path.home", lambda: tmp_path)
+    rc = cli.main([])
+    out = capsys.readouterr().out
+    assert rc == 1
+    assert "unexpected error" in out
+    assert (tmp_path / ".zeroday" / "logs" / "errors.log").exists()
+
+
+def test_main_guard_passes_through_system_exit(monkeypatch):
+    from zeroday import cli
+
+    def boom(argv=None):
+        raise SystemExit(2)
+
+    monkeypatch.setattr(cli, "_main_impl", boom)
+    with pytest.raises(SystemExit):
+        cli.main([])
+
+
+def test_main_guard_returns_exit_codes(monkeypatch):
+    from zeroday import cli
+    monkeypatch.setattr(cli, "_main_impl", lambda argv=None: 0)
+    assert cli.main([]) == 0
