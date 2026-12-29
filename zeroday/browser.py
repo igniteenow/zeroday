@@ -94,6 +94,7 @@ _CANARY_PAYLOADS = [
     '"><svg/onload={c}>',
     '"><body onload="{c}">',
     "javascript:{c}",
+    '<iframe src="javascript:{c}">',  # sanitizer-evasion class (iframe context)
 ]
 
 # Secret patterns found in client-side storage.
@@ -118,6 +119,7 @@ def _token() -> str:
 COMMON_CLIENT_ROUTES = [
     "/", "/search", "/login", "/register", "/signup", "/signin",
     "/account", "/profile", "/admin", "/dashboard", "/home", "/settings",
+    "/track-result", "/track", "/order", "/status", "/contact", "/about",
 ]
 COMMON_XSS_PARAMS = ["q", "search", "query", "name", "id", "msg", "ref", "next", "redirect", "url"]
 
@@ -323,7 +325,7 @@ class Browser:
         for param, (path, paths, tok) in confirmed_by_param.items():
             routes_note = f" (reachable via {len(paths)} routes: {', '.join(sorted(paths)[:6])})" if len(paths) > 1 else ""
             findings.append(Finding(
-                title="DOM XSS — payload executed (confirmed)",
+                title="DOM/reflected XSS — payload executed (confirmed)",
                 severity="critical",
                 category="injection",
                 endpoint=f"{self.base_url}{path}?{param}=<payload>",

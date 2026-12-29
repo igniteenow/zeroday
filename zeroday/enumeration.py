@@ -427,12 +427,25 @@ def discover_openapi_surface(client: HttpClient, base_url: str) -> tuple[list[Fi
 
 
 def _spa_fallback(body: str, root_body: str) -> bool:
-    """True when `body` is the SPA index fallback (identical to the root page).
+    """True when `body` is the SPA index fallback (same shell as the root page).
 
     Single-page apps serve their index shell for every unknown route, so a 200
     on `/.git/config` or `/admin` means nothing unless the body differs from `/`.
+    Shells regenerate per-request nonces/attributes, so exact equality misses
+    them — compare the <title> and near-identical structure instead.
     """
-    return bool(root_body) and body.strip() == root_body.strip()
+    if not root_body:
+        return False
+    if body.strip() == root_body.strip():
+        return True
+    bt = re.search(r"<title[^>]*>(.*?)</title>", body, re.I | re.S)
+    rt = re.search(r"<title[^>]*>(.*?)</title>", root_body, re.I | re.S)
+    if bt and rt and bt.group(1).strip() == rt.group(1).strip():
+        import difflib
+        ratio = difflib.SequenceMatcher(
+            None, body[:4000], root_body[:4000]).ratio()
+        return ratio > 0.90
+    return False
 
 
 def enumerate_endpoints(
