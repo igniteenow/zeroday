@@ -97,7 +97,7 @@ CHALLENGE_SIGNATURES: dict[str, dict] = {
     "httpHeaderXssChallenge": {"patterns": [r"http-header xss"], "note": "XSS via HTTP header"},
     "usernameXssChallenge": {"patterns": [r"csp bypass"], "note": "CSP bypass XSS"},
     # --- Broken Access Control -------------------------------------------
-    "adminSectionChallenge": {"patterns": [r"admin(?:istration)?(?: panel| access| interface)"], "note": "Admin section reachable"},
+    "adminSectionChallenge": {"patterns": [r"admin(?:istration)?(?: panel| access| interface)", r"account takeover exploited — admin|admin@[\w.-]+ session reaches privileged"], "note": "Admin section reachable"},
     "basketAccessChallenge": {"patterns": [r"idor|insecure direct object|basket/\{id\}"], "note": "View another user's basket (IDOR)"},
     "changeProductChallenge": {"patterns": [r"product tampering"], "note": "Change product data"},
     "feedbackChallenge": {"patterns": [r"five-star feedback"], "note": "Submit feedback as another user"},
@@ -125,8 +125,13 @@ CHALLENGE_SIGNATURES: dict[str, dict] = {
     },
     # --- Sensitive Data Exposure / Disclosures ---------------------------
     "directoryListingChallenge": {"patterns": [r"directory listing|ftp|confidential document"], "note": "Directory listing exposes files"},
-    "emailLeakChallenge": {"patterns": [r"email leak"], "note": "Email disclosed in error"},
+    "emailLeakChallenge": {"patterns": [r"email leak", r"email (address )?disclosed"], "note": "Email disclosed in error"},
     "errorHandlingChallenge": {"patterns": [r"verbose error|stack trace|traceback"], "note": "Verbose error handling"},
+    "exposedMetricsChallenge": {"patterns": [r"exposed metrics endpoint"], "note": "Metrics endpoint exposed"},
+    "accessLogDisclosureChallenge": {"patterns": [r"exposed (server )?access logs?"], "note": "Access logs disclosed"},
+    # "Vulnerable Infrastructure": access the misplaced IaC files — our
+    # Terraform/IaC exposure finding is exactly that proof.
+    "vulnerableDockerImageChallenge": {"patterns": [r"misplaced iac files|infrastructure/terraform"], "note": "Misplaced IaC files accessed"},
     "forgottenBackupChallenge": {"patterns": [r"backup"], "note": "Forgotten sales backup"},
     "forgottenDevBackupChallenge": {"patterns": [r"backup|developer"], "note": "Forgotten dev backup"},
     "deprecatedInterfaceChallenge": {
@@ -224,9 +229,8 @@ _NON_SCANNER_CHALLENGES = {
     "loginAmyChallenge", "loginRapperChallenge", "loginSupportChallenge",
     "dlpPasswordSprayingChallenge", "dlpPastebinDataLeakChallenge",
     "geoStalkingMetaChallenge", "geoStalkingVisualChallenge",
-    "closeNotificationsChallenge", "csafChallenge", "exposedMetricsChallenge",
-    "accessLogDisclosureChallenge", "supplyChainAttackChallenge",
-    "vulnerableDockerImageChallenge", "iacLeakedKeyChallenge",
+    "closeNotificationsChallenge", "csafChallenge",
+    "supplyChainAttackChallenge", "iacLeakedKeyChallenge",
 }
 
 

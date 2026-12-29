@@ -55,6 +55,7 @@ TAXONOMY: dict[str, tuple[str, list[str]]] = {
         "security_headers", "cookie_flags", "http_methods",
         "verbose_errors", "host_header", "subdomain_takeover",
         "websocket", "cache_poisoning", "obscure_files", "waf_bypass",
+        "error_response_intel",
     ]),
     "components": ("Vulnerable & Outdated Components", [
         "outdated_components",

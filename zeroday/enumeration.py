@@ -24,7 +24,7 @@ COMMON_PATHS = [
     # Generic modern REST/API surface (SPAs put the attack surface here).
     "rest", "rest/", "api/v2", "api/users", "api/login", "api/health",
     "api/config", "openapi.json", "api/docs", "v1/", "v2/", "uploads/",
-    "upload", "file-upload", "ftp/",
+    "upload", "file-upload", "ftp/", "support/logs", "support/logs/access.log",
 ]
 
 SENSITIVE_PATHS = {
@@ -41,6 +41,9 @@ SENSITIVE_PATHS = {
     "phpinfo.php": "PHP info disclosure",
     "info.php": "PHP info disclosure",
     "server-status": "Apache server-status",
+    "metrics": "Exposed metrics endpoint",
+    "support/logs": "Exposed server access logs",
+    "support/logs/access.log": "Exposed server access logs",
 }
 
 SENSITIVE_BODY_MARKERS = {
