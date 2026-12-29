@@ -296,7 +296,7 @@ class Browser:
         # Grouped by sink-param: an SPA wildcard route often maps many routes to
         # one reflecting component, so the same param is ONE vuln reachable on
         # many paths — collapse to a single finding, not one per route alias.
-        confirmed_by_param: dict[str, tuple[str, list[str], str]] = {}
+        confirmed_by_param: dict[str, tuple[str, list[str], str, str]] = {}
         suspected_by_param: dict[str, tuple[str, list[str]]] = {}
         for path, param in reflecting:
             tok = _token()
@@ -316,13 +316,13 @@ class Browser:
                 if executed:
                     break
             if executed:
-                cur = confirmed_by_param.get(param, (path, [], ""))
-                confirmed_by_param[param] = (cur[0], cur[1] + [path], tok)
+                cur = confirmed_by_param.get(param, (path, [], "", ""))
+                confirmed_by_param[param] = (cur[0], cur[1] + [path], tok, tmpl)
             else:
                 cur = suspected_by_param.get(param, (path, []))
                 suspected_by_param[param] = (cur[0], cur[1] + [path])
 
-        for param, (path, paths, tok) in confirmed_by_param.items():
+        for param, (path, paths, tok, tmpl) in confirmed_by_param.items():
             routes_note = f" (reachable via {len(paths)} routes: {', '.join(sorted(paths)[:6])})" if len(paths) > 1 else ""
             findings.append(Finding(
                 title="DOM/reflected XSS — payload executed (confirmed)",
@@ -331,7 +331,8 @@ class Browser:
                 endpoint=f"{self.base_url}{path}?{param}=<payload>",
                 description=(
                     f"Payload in parameter `{param}` executed in the browser "
-                    f"(callback fired){routes_note}. This is proof of cross-site scripting, not reflection."
+                    f"(callback fired){routes_note}. This is proof of cross-site scripting, not reflection. "
+                    f"Firing payload: {tmpl}"
                 ),
                 remediation="Encode/sanitize untrusted input on the client AND server; apply a strict CSP.",
                 evidence=Evidence(method="GET", url=f"{self.base_url}{path}?{param}=<payload>",

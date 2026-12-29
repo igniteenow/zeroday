@@ -24,3 +24,4 @@ from . import session_security  # noqa: F401  (registers session-cookie attack s
 from . import waf_bypass  # noqa: F401  (registers WAF challenge detection + bypass proof)
 from . import endpoint_behavior  # noqa: F401  (registers endpoint behavior matrix)
 from . import hidden       # noqa: F401  (registers hidden routes / forbidden files / decode-follow / log creds / captcha / registration abuse)
+from . import actions      # noqa: F401  (registers feedback rigging / policy surface / missing encoding / API-only XSS / zip slip)

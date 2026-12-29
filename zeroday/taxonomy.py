@@ -43,7 +43,7 @@ TAXONOMY: dict[str, tuple[str, list[str]]] = {
     ]),
     "file_access": ("File Access & Upload (traversal/upload RCE)", [
         "path_traversal", "file_upload_rce", "upload_abuse",
-        "forbidden_file_retrieval", "decode_and_follow",
+        "forbidden_file_retrieval", "decode_and_follow", "zip_slip",
     ]),
     "auth": ("Authentication (default creds/weak policy/JWT/session)", [
         "default_credentials", "broken_authentication", "registration_abuse", "password_reset", "jwt",
@@ -56,7 +56,7 @@ TAXONOMY: dict[str, tuple[str, list[str]]] = {
         "security_headers", "cookie_flags", "http_methods",
         "verbose_errors", "host_header", "subdomain_takeover",
         "websocket", "cache_poisoning", "obscure_files", "waf_bypass",
-        "error_response_intel", "hidden_routes",
+        "error_response_intel", "hidden_routes", "policy_surface", "missing_encoding",
     ]),
     "components": ("Vulnerable & Outdated Components", [
         "outdated_components",
@@ -68,10 +68,10 @@ TAXONOMY: dict[str, tuple[str, list[str]]] = {
         "ssrf",
     ]),
     "business_logic": ("Business Logic (price tampering/race conditions)", [
-        "logic_flaws", "business_logic", "race_condition",
+        "logic_flaws", "business_logic", "race_condition", "feedback_rigging",
     ]),
     "api": ("API Security (GraphQL/excessive data)", [
-        "graphql", "sensitive_data",
+        "graphql", "sensitive_data", "api_only_xss",
     ]),
 }
 
