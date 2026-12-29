@@ -25,3 +25,4 @@ from . import waf_bypass  # noqa: F401  (registers WAF challenge detection + byp
 from . import endpoint_behavior  # noqa: F401  (registers endpoint behavior matrix)
 from . import hidden       # noqa: F401  (registers hidden routes / forbidden files / decode-follow / log creds / captcha / registration abuse)
 from . import actions      # noqa: F401  (registers feedback rigging / policy surface / missing encoding / API-only XSS / zip slip)
+from . import account_recovery  # noqa: F401  (registers security-question resets / credential lore / weak-crypto disclosure / seasonal product / data-export injection / IaC keys)

@@ -30,6 +30,7 @@ TAXONOMY: dict[str, tuple[str, list[str]]] = {
         "command_injection", "blind_command_injection", "ssti",
         "xxe", "ldap_injection", "xpath_injection", "crlf", "sjs_injection",
         "prototype_pollution", "xxe_upload", "nosql_body", "login_harvest",
+        "data_export_injection",
         "ssti_auth",
     ]),
     "xss": ("Cross-Site Scripting (reflected/DOM/client)", [
@@ -40,6 +41,7 @@ TAXONOMY: dict[str, tuple[str, list[str]]] = {
         "idor", "idor_auth", "admin_access", "cors", "csrf",
         "open_redirect", "client_redirect", "mass_assignment",
         "redirect_allowlist", "feedback_forgery", "endpoint_behavior",
+        "hidden_seasonal_product",
     ]),
     "file_access": ("File Access & Upload (traversal/upload RCE)", [
         "path_traversal", "file_upload_rce", "upload_abuse",
@@ -48,9 +50,11 @@ TAXONOMY: dict[str, tuple[str, list[str]]] = {
     "auth": ("Authentication (default creds/weak policy/JWT/session)", [
         "default_credentials", "broken_authentication", "registration_abuse", "password_reset", "jwt",
         "session_security", "captcha_bypass", "registration_abuse_extra",
+        "credential_lore", "security_question_reset",
     ]),
     "crypto": ("Cryptography (TLS/secrets exposure)", [
         "tls_config", "client_secrets", "js_secret_scan", "log_credential_harvest",
+        "weak_crypto_informer", "iac_key_extraction",
     ]),
     "misconfiguration": ("Security Misconfiguration (headers/methods/errors/host/WAF)", [
         "security_headers", "cookie_flags", "http_methods",
