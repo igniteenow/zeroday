@@ -107,6 +107,10 @@ def build_parser() -> argparse.ArgumentParser:
                    help="Watch cycle interval: 30m, 1h, 24h, daily, or seconds (default 1h).")
     p.add_argument("--cycles", type=int, default=None,
                    help="Stop the watch daemon after N cycles (default: run forever).")
+    p.add_argument("--fast-check", metavar="INTERVAL", default=None,
+                   help="Watch mode: between full cycles, poll the endpoint inventory "
+                        "this often (e.g. 5m) and start the full hunt the moment a NEW "
+                        "endpoint drops. New stack CVEs are watched every cycle.")
 
     skills = p.add_argument_group("Skills (self-improvement)")
     skills.add_argument("--skills-dir", metavar="DIR",
@@ -131,16 +135,15 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def _print_web_results(result: dict) -> None:
+    from .ui import bold, scorecard, sev
     findings = result["findings"]
     counts = {"critical": 0, "high": 0, "medium": 0, "low": 0, "info": 0}
     for f in findings:
         counts[f.severity] = counts.get(f.severity, 0) + 1
-    print(f"\n=== Results: {len(findings)} findings ===")
-    for sev in ("critical", "high", "medium", "low", "info"):
-        if counts[sev]:
-            print(f"  {SEV_EMOJI[sev]} {sev}: {counts[sev]}")
+    print(f"\n{bold('Findings detail')} — "
+          f"{len(findings)} total, each with captured evidence")
     for f in findings:
-        print(f"\n[{f.severity.upper()}] {f.title}")
+        print(f"\n[{sev(f.severity.upper(), f.severity)}] {f.title}")
         print(f"  {f.endpoint}  ({f.confidence})")
 
     # Decision transparency: bug-class coverage, research actions, chains.
@@ -155,14 +158,13 @@ def _print_web_results(result: dict) -> None:
     if chains:
         print(f"=== Chains composed: {len(chains)} multi-bug attack path(s) ===")
         for c in chains:
-            print(f"  🔗 [{c.severity.upper()}] {c.title.split('—')[0].strip()} ({c.confidence})")
+            print(f"  🔗 [{sev(c.severity.upper(), c.severity)}] "
+                  f"{c.title.split('—')[0].strip()} ({c.confidence})")
     research = (info.get("research") or {}).get("notes") or []
     if research:
         print(f"=== Research: {len(research)} lookup(s) "
               f"({', '.join(sorted({n.get('trigger', '?') for n in research}))}) ===")
-    print("\n=== Reports ===")
-    for kind, path in result["paths"].items():
-        print(f"  {kind}: {path}")
+    print("\n" + scorecard(result))
 
 
 def _run_ai(args) -> int:
@@ -382,9 +384,18 @@ def _main_impl(argv: list[str] | None = None) -> int:
             interval = parse_interval(args.interval)
         except ValueError:
             build_parser().error(f"invalid --interval {args.interval!r} (try 30m, 1h, 24h)")
-        daemon = WatchDaemon(args.target, interval_s=interval, **agent_kwargs)
+        fast_check_s = None
+        if args.fast_check:
+            try:
+                fast_check_s = parse_interval(args.fast_check)
+            except ValueError:
+                build_parser().error(f"invalid --fast-check {args.fast_check!r} (try 5m, 15m)")
+        daemon = WatchDaemon(args.target, interval_s=interval,
+                             fast_check_s=fast_check_s, **agent_kwargs)
         print(f"[*] 24/7 watch: {args.target} every {args.interval} "
-              f"({'forever' if args.cycles is None else f'{args.cycles} cycle(s)'}). Ctrl-C stops.")
+              f"({'forever' if args.cycles is None else f'{args.cycles} cycle(s)'}). "
+              + (f"Fast endpoint check every {args.fast_check}. " if args.fast_check else "")
+              + "Ctrl-C stops.")
         summary = daemon.run_forever(max_cycles=args.cycles)
         print(f"[*] watch ended ({summary['stopped_by']}): "
               f"{len(summary['cycles'])} cycle(s) completed")

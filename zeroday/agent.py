@@ -177,6 +177,8 @@ class PentestAgent:
         ``finalize``) so the interactive agent shell can drive them individually
         as tools rather than as a fixed batch.
         """
+        import time as _time
+        _started = _time.time()
         self.recon_phase()
         # Senior-hacker order: before attacking, research what this stack is
         # already known to suffer from (fingerprint CVEs). Research is
@@ -213,6 +215,8 @@ class PentestAgent:
         # door is unlocked; a pentester walks through it.
         self.exploit_phase()
 
+        self.info["duration_s"] = round(_time.time() - _started, 1)
+        self.info["requests_made"] = len(getattr(self.client, "transcript", []) or [])
         return self.finalize()
 
     # ------------------------------------------------------------ phases

@@ -61,6 +61,7 @@ class TargetModel:
     endpoints: list[str] = field(default_factory=list)
     surface: list[dict] = field(default_factory=list)
     headers: dict = field(default_factory=dict)
+    os: str | None = None
 
     @classmethod
     def from_info(cls, info: dict) -> "TargetModel":
@@ -70,6 +71,7 @@ class TargetModel:
             endpoints=list(info.get("endpoints") or []),
             surface=list(info.get("surface") or []),
             headers=dict(info.get("headers") or {}),
+            os=info.get("os"),
         )
 
 
@@ -152,6 +154,16 @@ class ReasoningEngine:
             add("deserialization", "low", "ASP.NET surface may accept serialized view state.")
         if "php" in tech_l:
             add("xxe", "low", "PHP/XML surface may expand external entities.")
+        # Stack-aware hunting: the fingerprint dictates the threat model
+        # (Java -> deserialization, PHP -> LFI/wrappers, Node -> prototype
+        # pollution, Python -> SSTI/pickle, IIS -> Windows paths/ViewState).
+        # One hypothesis per module, highest-priority rationale wins.
+        from .stackmap import stack_hypotheses
+        existing = {h.attack_class for h in hyp}
+        for mod_name, why in stack_hypotheses(m.tech):
+            if mod_name not in existing:
+                add(mod_name, "medium", why)
+                existing.add(mod_name)
         if pl & {"cmd", "host", "ip", "ping"}:
             add("command_injection", "medium", "Command-like parameter observed.")
         # CORS / JWT / smuggling are cheap and always worth a look.

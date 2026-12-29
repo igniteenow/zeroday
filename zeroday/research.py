@@ -165,6 +165,49 @@ class ResearchEngine:
                 pass
         return note
 
+    def recent_cves(self, tech: list[str], days: int = 7,
+                    trigger: str = "cve-drop-watch") -> list[ResearchNote]:
+        """CVEs *published in the last `days` days* for the fingerprinted stack.
+
+        The watch daemon's trigger: a new CVE drops for a product the target
+        runs — hunt it before the window closes. One bounded query per
+        versioned product, fail-closed (offline => status 'unavailable').
+        """
+        from datetime import datetime, timedelta, timezone
+        end = datetime.now(timezone.utc)
+        start = end - timedelta(days=days)
+        fmt = "%Y-%m-%dT%H:%M:%S.000"
+        notes: list[ResearchNote] = []
+        for product, _version in self.versioned_components(tech)[:MAX_LOOKUPS]:
+            note = ResearchNote(trigger=trigger,
+                                query=f"{product} (published last {days}d)",
+                                source="nvd")
+            self.notes.append(note)
+            data = self.fetcher(NVD_API, {
+                "keywordSearch": product,
+                "pubStartDate": start.strftime(fmt),
+                "pubEndDate": end.strftime(fmt),
+                "resultsPerPage": 10,
+            }, self.timeout)
+            if data is None:
+                note.status = "unavailable"
+                notes.append(note)
+                continue
+            for v in (data.get("vulnerabilities") or [])[:10]:
+                cve = v.get("cve") or {}
+                desc = ""
+                for d in cve.get("descriptions") or []:
+                    if d.get("lang") == "en":
+                        desc = d.get("value", "")
+                        break
+                if cve.get("id"):
+                    note.hits.append({"id": cve["id"],
+                                      "published": cve.get("published", ""),
+                                      "description": desc[:300]})
+            note.status = "ok" if note.hits else "empty"
+            notes.append(note)
+        return notes
+
     def local_research(self, query: str, trigger: str) -> ResearchNote:
         """Search the skill library + knowledge store — what zeroday already knows."""
         note = ResearchNote(trigger=trigger, query=query, source="skills+knowledge")

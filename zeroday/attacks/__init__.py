@@ -22,3 +22,4 @@ from . import rce         # noqa: F401  (registers file-upload/blind-cmdi/xpath/
 from . import sensitive   # noqa: F401  (registers sensitive-data exposure)
 from . import session_security  # noqa: F401  (registers session-cookie attack surface)
 from . import waf_bypass  # noqa: F401  (registers WAF challenge detection + bypass proof)
+from . import endpoint_behavior  # noqa: F401  (registers endpoint behavior matrix)

@@ -79,9 +79,15 @@ class WatchDaemon:
     """Runs an engagement every ``interval_s`` seconds, forever, and diffs."""
 
     def __init__(self, target: str, interval_s: float = 3600.0,
-                 state_dir: str | None = None, **agent_kwargs) -> None:
+                 state_dir: str | None = None, fast_check_s: float | None = None,
+                 **agent_kwargs) -> None:
         self.target = target
         self.interval_s = interval_s
+        # Fast check: between full cycles, poll the endpoint inventory cheaply;
+        # the moment a NEW endpoint drops, the full hunt starts immediately —
+        # the agent never waits for the next scheduled cycle while fresh
+        # attack surface sits unexamined.
+        self.fast_check_s = fast_check_s
         self.agent_kwargs = agent_kwargs
         root = Path(state_dir) if state_dir else (Path.home() / ".zeroday" / "watch")
         self.state_dir = root / _slug(target)
@@ -103,6 +109,39 @@ class WatchDaemon:
         tmp.write_text(json.dumps(state, indent=2), encoding="utf-8")
         os.replace(tmp, self.state_path)  # atomic on POSIX + Windows
 
+    # ------------------------------------------------------- watch triggers
+
+    def _quick_endpoints(self) -> list[str] | None:
+        """Cheap endpoint inventory for between-cycle drift detection.
+        Returns None on any failure — a network blip must never trigger a hunt."""
+        try:
+            from .enumeration import enumerate_endpoints
+            from .http_client import HttpClient
+            client = HttpClient(self.target)
+            _findings, endpoints, _surface = enumerate_endpoints(client, max_depth=0)
+            return sorted(set(endpoints))
+        except Exception:
+            return None
+
+    def _cve_watch(self, tech: list[str], state: dict) -> list[dict]:
+        """New CVEs published for the target's stack since the last cycle.
+        Fail-closed: offline/error simply means no CVE news this cycle."""
+        try:
+            from .research import ResearchEngine
+            engine = ResearchEngine()
+            known = set(state.get("known_cves") or [])
+            found: list[dict] = []
+            for note in engine.recent_cves(tech):
+                for hit in note.hits:
+                    if hit["id"] not in known:
+                        found.append({"cve": hit["id"], "product": note.query,
+                                      "published": hit.get("published", ""),
+                                      "description": hit.get("description", "")})
+            state["known_cves"] = sorted(known | {f["cve"] for f in found})
+            return found
+        except Exception:
+            return []
+
     # ------------------------------------------------------------------- loop
 
     def request_stop(self, *_args) -> None:
@@ -120,6 +159,14 @@ class WatchDaemon:
             cur_endpoints = list(result["info"].get("endpoints") or [])
             diff = diff_cycles(state["findings"], cur_sig,
                                state["endpoints"], cur_endpoints)
+            # CVE-drop watch: anything published for this stack since the last
+            # cycle becomes a hunt target on the spot.
+            tech = list(result["info"].get("tech") or [])
+            new_cves = self._cve_watch(tech, state)
+            if new_cves:
+                diff["new_cves"] = new_cves
+            if tech:
+                state["tech"] = tech
             state.update({
                 "cycles": cycle,
                 "findings": cur_sig,
@@ -168,15 +215,39 @@ class WatchDaemon:
                       f"{outcome['findings']} findings "
                       f"(+{d['new']} new, -{d['resolved']} resolved) "
                       f"in {outcome['duration_s']}s")
+                new_cves = outcome["diff"].get("new_cves") or []
+                if new_cves:
+                    print(f"[watch] NEW CVE(s) for this stack: "
+                          + ", ".join(c["cve"] for c in new_cves[:8]))
+                added = outcome["diff"].get("endpoints_added") or []
+                if added:
+                    print(f"[watch] NEW ENDPOINTS hunted: "
+                          + ", ".join(added[:8]))
             else:
                 print(f"[watch] cycle {outcome['cycle']} FAILED: "
                       f"{outcome.get('error')} — next cycle on schedule")
             if max_cycles is not None and len(summary["cycles"]) >= max_cycles:
                 break
-            # Sleep in small slices so SIGINT stops us promptly.
+            # Sleep in small slices so SIGINT stops us promptly; when a fast
+            # check is armed, poll the endpoint inventory and run the full
+            # hunt the moment a new endpoint drops.
             deadline = time.time() + self.interval_s
+            fast_s = self.fast_check_s
+            next_fast = (time.time() + fast_s) if fast_s else None
             while time.time() < deadline and not self._stop:
                 time.sleep(min(1.0, deadline - time.time()))
+                if next_fast and fast_s and time.time() >= next_fast:
+                    next_fast = time.time() + fast_s
+                    current = self._quick_endpoints()
+                    if current is None:
+                        continue
+                    prev = set(self._load_state().get("endpoints") or [])
+                    drift = sorted(set(current) - prev)
+                    if drift:
+                        print(f"[watch] NEW ENDPOINTS dropped: "
+                              f"{', '.join(drift[:8])}"
+                              f"{' ...' if len(drift) > 8 else ''} — hunting now")
+                        deadline = time.time()  # full cycle immediately
         if self._stop:
             summary["stopped_by"] = "signal"
         return summary

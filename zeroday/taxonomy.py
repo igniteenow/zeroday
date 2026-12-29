@@ -39,7 +39,7 @@ TAXONOMY: dict[str, tuple[str, list[str]]] = {
     "access_control": ("Broken Access Control (IDOR/admin/CORS/CSRF/redirect)", [
         "idor", "idor_auth", "admin_access", "cors", "csrf",
         "open_redirect", "client_redirect", "mass_assignment",
-        "redirect_allowlist", "feedback_forgery",
+        "redirect_allowlist", "feedback_forgery", "endpoint_behavior",
     ]),
     "file_access": ("File Access & Upload (traversal/upload RCE)", [
         "path_traversal", "file_upload_rce", "upload_abuse",
