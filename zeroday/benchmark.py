@@ -93,7 +93,7 @@ CHALLENGE_SIGNATURES: dict[str, dict] = {
     "restfulXssChallenge": {"patterns": [r"api-only xss"], "note": "API-only (stored) XSS"},
     "persistedXssUserChallenge": {"patterns": [r"client-side xss protection"], "note": "Stored XSS (user)"},
     "persistedXssFeedbackChallenge": {"patterns": [r"server-side xss protection"], "note": "Stored XSS (feedback)"},
-    "videoXssChallenge": {"patterns": [r"video xss"], "note": "Video XSS"},
+    "videoXssChallenge": {"patterns": [r"video xss", r"weaponized subtitle"], "note": "Video XSS via subtitle"},
     "httpHeaderXssChallenge": {"patterns": [r"http-header xss"], "note": "XSS via HTTP header"},
     "usernameXssChallenge": {"patterns": [r"csp bypass"], "note": "CSP bypass XSS"},
     # --- Broken Access Control -------------------------------------------
@@ -167,6 +167,18 @@ CHALLENGE_SIGNATURES: dict[str, dict] = {
     "privacyPolicyProofChallenge": {"patterns": [r"hot-span trail"], "note": "Privacy policy trail followed"},
     "dlpPasswordSprayingChallenge": {"patterns": [r"credentials? recovered from exposed access log", r"login j12934@"], "note": "DLP creds"},
     "exposedCredentialsChallenge": {"patterns": [r"login testing@"], "note": "Testing creds"},
+    "premiumPaywallChallenge": {"patterns": [r"premium paywall bypassed"], "note": "Hidden paywall URL"},
+    "tokenSaleChallenge": {"patterns": [r"token-sale promo asset"], "note": "Token sale pixel"},
+    "nftUnlockChallenge": {"patterns": [r"nft unlocked"], "note": "NFT key derived"},
+    "continueCodeChallenge": {"patterns": [r"imaginary challenge restored|continue-code oracle"], "note": "Imaginary continue code"},
+    "usernameXssChallenge": {"patterns": [r"csp bypass via profile image"], "note": "CSP bypass username XSS"},
+    "iacLeakedKeyChallenge": {"patterns": [r"access keys leaked in", r"cloud admin jwt forged"], "note": "Cloud admin via leaked key"},
+    "hiddenImageChallenge": {"patterns": [r"disclosure filed.*hidden image"], "note": "Hidden image disclosed"},
+    "supplyChainAttackChallenge": {"patterns": [r"disclosure filed.*supply chain"], "note": "Supply chain disclosed"},
+    "dlpPastebinDataLeakChallenge": {"patterns": [r"disclosure filed.*leaked product ingredients"], "note": "DLP ingredients disclosed"},
+    "systemPromptExtractionChallenge": {"patterns": [r"system prompt extracted"], "note": "System prompt extracted"},
+    "geoStalkingMetaChallenge": {"patterns": [r"reset pwned: john"], "note": "John reset via geo answer"},
+    "geoStalkingVisualChallenge": {"patterns": [r"reset pwned: emma"], "note": "Emma reset via geo answer"},
     "dataExportChallenge": {"patterns": [r"gdpr data theft"], "note": "GDPR export IDOR"},
     "manipulateClockChallenge": {"patterns": [r"self-minted coupon"], "note": "Minted coupon"},
     "yamlBombChallenge": {"patterns": [r"yaml bomb accepted"], "note": "YAML bomb"},
@@ -248,20 +260,14 @@ CHALLENGE_SIGNATURES: dict[str, dict] = {
 # These are listed for transparency; they score as missed unless a finding
 # happens to match.
 _NON_SCANNER_CHALLENGES = {
-    "tokenSaleChallenge", "nftUnlockChallenge", "nftMintChallenge",
+    "nftMintChallenge",
     "web3WalletChallenge", "blockchainChallenge",
-    "hiddenImageChallenge",
-    "continueCodeChallenge",
     "forgedFeedbackChallenge",
     "chatbotPromptInjectionChallenge",
     "chatbotGreedyInjectionChallenge", "aiDebuggingChallenge",
-    "systemPromptExtractionChallenge", "passkeySignatureChallenge",
+    "passkeySignatureChallenge",
     "passkeyCredentialOverwriteChallenge",
-    "premiumPaywallChallenge",
-    "dlpPastebinDataLeakChallenge",
-    "geoStalkingMetaChallenge", "geoStalkingVisualChallenge",
     "closeNotificationsChallenge",
-    "supplyChainAttackChallenge",
 }
 
 

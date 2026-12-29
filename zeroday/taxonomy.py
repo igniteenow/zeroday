@@ -30,12 +30,12 @@ TAXONOMY: dict[str, tuple[str, list[str]]] = {
         "command_injection", "blind_command_injection", "ssti",
         "xxe", "ldap_injection", "xpath_injection", "crlf", "sjs_injection",
         "prototype_pollution", "xxe_upload", "nosql_body", "login_harvest",
-        "data_export_injection", "ephemeral_accountant",
+        "data_export_injection", "ephemeral_accountant", "video_xss_subtitle",
         "ssti_auth",
     ]),
     "xss": ("Cross-Site Scripting (reflected/DOM/client)", [
         "reflected_xss", "dom_xss", "stored_xss", "reflected_xss_html",
-        "header_xss", "api_xss",
+        "header_xss", "api_xss", "username_csp_xss",
     ]),
     "access_control": ("Broken Access Control (IDOR/admin/CORS/CSRF/redirect)", [
         "idor", "idor_auth", "admin_access", "cors", "csrf",
@@ -52,7 +52,7 @@ TAXONOMY: dict[str, tuple[str, list[str]]] = {
         "session_security", "captcha_bypass", "registration_abuse_extra",
         "credential_lore", "security_question_reset", "lore_reset_extended",
         "password_change_no_current", "oauth_derived_password",
-        "source_informed_logins", "twofactor_theft",
+        "source_informed_logins", "twofactor_theft", "nft_unlock", "cloud_admin_jwt",
     ]),
     "crypto": ("Cryptography (TLS/secrets exposure)", [
         "tls_config", "client_secrets", "js_secret_scan", "log_credential_harvest",
@@ -63,7 +63,8 @@ TAXONOMY: dict[str, tuple[str, list[str]]] = {
         "verbose_errors", "host_header", "subdomain_takeover",
         "websocket", "cache_poisoning", "obscure_files", "waf_bypass",
         "error_response_intel", "hidden_routes", "policy_surface", "missing_encoding",
-        "browser_finishers", "cross_site_imaging",
+        "missing_encoding_exact",
+        "browser_finishers", "cross_site_imaging", "hidden_paywall", "token_sale_pixel",
     ]),
     "components": ("Vulnerable & Outdated Components", [
         "outdated_components", "typosquat_informer",
@@ -76,10 +77,10 @@ TAXONOMY: dict[str, tuple[str, list[str]]] = {
     ]),
     "business_logic": ("Business Logic (price tampering/race conditions)", [
         "logic_flaws", "business_logic", "race_condition", "feedback_rigging",
-        "coupon_minting",
+        "coupon_minting", "imaginary_continue_code",
     ]),
     "api": ("API Security (GraphQL/excessive data)", [
-        "graphql", "sensitive_data", "api_only_xss",
+        "graphql", "sensitive_data", "api_only_xss", "content_disclosures",
     ]),
 }
 

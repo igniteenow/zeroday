@@ -50,10 +50,10 @@ def test_disabled_flags_mark_not_applicable():
               if n != "dom_xss"}
     matrix = coverage_matrix(ledger, enable_browser=False)
     assert matrix["xss"]["state"] == "tested"
-    # dom_xss excluded from applicable; the five HTTP-only xss modules remain
-    # (reflected/stored/header/api variants plant canaries over HTTP — no
-    # browser required).
-    assert matrix["xss"]["modules"] == 5
+    # dom_xss excluded from applicable; the six HTTP-only xss modules remain
+    # (reflected/stored/header/api/username-csp variants plant canaries over
+    # HTTP — no browser required).
+    assert matrix["xss"]["modules"] == 6
 
     # With ALL applicable xss modules unrun and the browser disabled, the class
     # is honestly untested — dom_xss does not count against it.

@@ -323,16 +323,21 @@ class BrowserFinishers(AttackModule):
                 tags=["hidden-route", "web3", "browser"],
             ))
             # 2. Privacy policy proof: collect span.hot words, follow the trail.
-            browser._goto(base + "/#/privacy-security/privacy-policy")
-            _time.sleep(1.5)
-            spans = browser.evaluate(
-                "Array.from(document.querySelectorAll('span.hot')).map(e => e.textContent)")
+            spans = None
+            for _attempt in range(4):
+                browser._goto(base + "/#/privacy-security/privacy-policy")
+                _time.sleep(2.5)  # policy text hydrates slowly under load
+                spans = browser.evaluate(
+                    "Array.from(document.querySelectorAll('span.hot')).map(e => e.textContent)")
+                if spans and len(spans) >= 3:
+                    break
             if spans and len(spans) >= 3:
                 parts = [re.sub(r"^https?://[^/]+", "", str(s).strip().lower())
                          for s in spans]
                 # Spans carry multi-word phrases — the trail is word-level.
                 path = "/" + "/".join(w for w in " ".join(parts).split() if w)
-                r = ctx.client.get(base + path)
+                # The solve hook demands a page-navigation context (Referer).
+                r = ctx.client.get(base + path, headers={"Referer": base + "/"})
                 findings.append(Finding(
                     title=f"Privacy-policy hot-span trail followed: {path}",
                     severity="info", category="security-misconfiguration",

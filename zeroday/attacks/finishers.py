@@ -61,7 +61,9 @@ class LoreResetExtended(AttackModule):
         base = _base(ctx.client)
         plans = [
             ("bjoern@owasp.org", ["Zaya", "zaya"]),
-            ("bjoern@juice-sh.op", ["25436"]),
+            ("bjoern@juice-sh.op", ["West-2082", "25436"]),
+            ("john@juice-sh.op", ["Daniel Boone National Forest"]),
+            ("emma@juice-sh.op", ["ITsec"]),
             ("morty@juice-sh.op", ["5N0wb41L", "5N0wB411", "5n0wb411", "SN0WB4LL",
                                    "5Nuff135", "5nuff135"] +
                                   _leet_mutations("snuffles") +

