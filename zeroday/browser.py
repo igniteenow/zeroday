@@ -13,8 +13,10 @@ fundamentally cannot reach — and that ARTEX's own benchmark losses are made of
 
 Fail-closed by design: if Playwright or a usable browser is missing, every
 method degrades to empty results instead of raising, and the rest of the
-engagement keeps running. Drives the system Edge/Chrome via Playwright
-``channel=`` so no bundled-browser download is required.
+engagement keeps running. Prefers Playwright's **bundled Chromium** — the
+agent's OWN browser, independent of whatever the host OS has installed —
+falling back to system Edge/Chrome via ``channel=`` only when the bundled
+build is absent.
 """
 
 from __future__ import annotations
@@ -148,7 +150,9 @@ class Browser:
         try:
             self._pw = sync_playwright().start()
             launched = None
-            for channel in ("msedge", "chrome", None):  # None = bundled chromium
+            # Own browser first: the bundled Chromium is the agent's browser,
+            # independent of the host OS. System channels are the fallback.
+            for channel in (None, "msedge", "chrome"):  # None = bundled chromium
                 try:
                     kw = {"headless": True}
                     if channel:

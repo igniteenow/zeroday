@@ -160,6 +160,18 @@ server OS (Windows vs Linux distro) and runtime from headers and
 session-cookie conventions (`JSESSIONID` → Java, `connect.sid` → Express,
 `ASP.NET_SessionId` → IIS/Windows, …).
 
+### Agent autonomy (agent, not harness)
+
+The LLM-driven loop carries capabilities beyond the fixed toolset:
+`create_tool` (write and run its own Python tooling when nothing fits),
+`web_research` (keyless live-web technique research when its knowledge runs
+out), `encode_payload` (every wire form of a payload — double-url, base64,
+entities, overlong UTF-8, mixed case — because the filter folded to one of
+them), and `read_code` + `list_source` (exhaustive, coverage-tracked source
+reading — every file, every line, never an audit from a sample). The
+built-in browser is Playwright's bundled Chromium — the agent's own
+browser, independent of the host OS.
+
 ## Exploitation (detection → demonstrated impact)
 
 A scanner stops at "the vulnerability exists". zeroday doesn't: after the

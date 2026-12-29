@@ -75,7 +75,22 @@ SYSTEM_PROMPT = (
     "attack path -> pivot -> report. Use run_command for arbitrary tooling "
     "(nmap, nuclei, ffuf, curl) and create_tool to build a small script when "
     "nothing fits. When you have covered the target, write the report: each "
-    "finding with its exploit path, captured proof, and demonstrated impact."
+    "finding with its exploit path, captured proof, and demonstrated impact.\n\n"
+    "Operate like a 30-year operator, not a harness:\n"
+    "- When NO existing tool fits the job, BUILD one with create_tool — a "
+    "parser, a fuzzer, an encoder, a state machine. You are an agent with "
+    "coding capability, not a fixed toolset.\n"
+    "- When your knowledge runs out, RESEARCH first with web_research (how to "
+    "find/exploit the class, bypass the WAF you detected, attack the stack "
+    "you fingerprinted), then fire what you learned.\n"
+    "- When a payload fails, never retry it raw: run encode_payload and fire "
+    "every wire form (double-url, base64, entities, overlong UTF-8...) — the "
+    "filter folded to one of them.\n"
+    "- Given source code, read it EXHAUSTIVELY with list_source + read_code: "
+    "every file, every line, to 100% coverage. Never audit from a sample — "
+    "the bug lives in the part a skimmer skipped.\n"
+    "- Persist what you learn: create_skill for reusable procedures, and "
+    "remember what worked — the next engagement starts warm."
 )
 
 
@@ -193,6 +208,55 @@ def build_tool_schemas() -> list[dict]:
                 },
             },
             ["name", "code"],
+        ),
+        _schema(
+            "web_research",
+            "Research a technique on the live web (no API key needed): how to "
+            "find or exploit a vulnerability class, bypass a specific WAF, "
+            "attack a fingerprinted stack, decode an unfamiliar response. Use "
+            "when your own knowledge and the skill library run out — research "
+            "first, then fire. Returns titles/URLs/snippets plus skimmed notes "
+            "from the top hits.",
+            {
+                "query": {"type": "string", "description": "What to research (e.g. 'bypass Cloudflare Turnstile headless', 'SSTI Jinja2 RCE filter bypass')."},
+            },
+            ["query"],
+        ),
+        _schema(
+            "encode_payload",
+            "Mutate ONE payload into every wire form — url, double-url, "
+            "utf8-percent, base64, hex, HTML entities, unicode escapes, mixed "
+            "case, null-byte, overlong UTF-8. When a payload fails, the filter "
+            "folded to a different encoding: fire the whole set via "
+            "send_request and watch which form lands.",
+            {
+                "payload": {"type": "string", "description": "The semantic payload to mutate (e.g. '{{7*7}}', '<script>alert(1)</script>')."},
+            },
+            ["payload"],
+        ),
+        _schema(
+            "read_code",
+            "Read a source file EXHAUSTIVELY — numbered lines, one page at a "
+            "time, with a coverage ledger (pct read + next_start). Keep paging "
+            "until complete=true: a file is read only when every line has been "
+            "seen. Use list_source first for the full inventory; never audit "
+            "from a sample.",
+            {
+                "path": {"type": "string", "description": "Absolute path of the source file to read."},
+                "start": {"type": "integer", "description": "1-based line to start from (default 1; continue at next_start)."},
+                "count": {"type": "integer", "description": "Lines per page (default 400)."},
+            },
+            ["path"],
+        ),
+        _schema(
+            "list_source",
+            "Inventory every source file under a directory (size-ordered, "
+            "binaries marked) so code review works a checklist instead of "
+            "wandering. Pair with read_code to read every file to 100%.",
+            {
+                "path": {"type": "string", "description": "Root directory of the source tree."},
+            },
+            ["path"],
         ),
         _schema(
             "list_skills",
@@ -395,6 +459,9 @@ class ToolExecutor:
         self._recon_done = False
         self._enum_done = False
         self.command_history: list[dict] = []
+        # Code-reading coverage ledger: a file counts as read only at 100%.
+        from .codereader import Coverage
+        self._code_coverage = Coverage(agent.out_dir)
         # The scope gate enforces the engagement scope on the ACTUAL egress —
         # every command and request the agent runs — not just on planner
         # records. (This is the property ARTEX lacked when honeypots popped it.)
@@ -585,6 +652,41 @@ class ToolExecutor:
             return {"tool": script_path, "exit": -1, "error": "timed out after 120s"}
         except Exception as e:
             return {"tool": script_path, "exit": -1, "error": f"{type(e).__name__}: {e}"}
+
+    # --------------------------------------- research / payloads / code read
+
+    def _tool_web_research(self, args: dict) -> dict:
+        query = str(args.get("query") or "").strip()
+        if not query:
+            return {"error": "web_research requires `query`"}
+        from .webresearch import research_technique
+        return research_technique(query)
+
+    def _tool_encode_payload(self, args: dict) -> dict:
+        payload = args.get("payload")
+        if payload is None or str(payload) == "":
+            return {"error": "encode_payload requires `payload`"}
+        from .payloads import mutate_table
+        return {"payload": str(payload), "mutations": mutate_table(str(payload))}
+
+    def _tool_read_code(self, args: dict) -> dict:
+        path = str(args.get("path") or "").strip()
+        if not path:
+            return {"error": "read_code requires `path`"}
+        from .codereader import read_lines
+        result = read_lines(path, start=int(args.get("start") or 1),
+                            count=int(args.get("count") or 400))
+        # Coverage ledger: the loop can prove nothing was skipped.
+        self._code_coverage.record(path, result.get("next_start", 1) - 1)
+        return result
+
+    def _tool_list_source(self, args: dict) -> dict:
+        path = str(args.get("path") or "").strip()
+        if not path:
+            return {"error": "list_source requires `path`"}
+        from .codereader import list_source_files
+        files = list_source_files(path)
+        return {"root": path, "files": files, "total": len(files)}
 
     # ------------------------------------------------------ skills + memory
 

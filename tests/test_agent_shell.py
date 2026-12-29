@@ -31,6 +31,7 @@ EXPECTED_TOOLS = {
     "pivot", "exploit", "run_command", "get_findings", "report",
     "list_skills", "load_skill", "create_skill", "recall",
     "run_tool", "audit_source",
+    "web_research", "encode_payload", "read_code", "list_source",
 }
 
 
