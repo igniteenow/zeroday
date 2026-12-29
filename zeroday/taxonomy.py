@@ -44,16 +44,17 @@ TAXONOMY: dict[str, tuple[str, list[str]]] = {
     "file_access": ("File Access & Upload (traversal/upload RCE)", [
         "path_traversal", "file_upload_rce", "upload_abuse",
     ]),
-    "auth": ("Authentication (default creds/weak policy/JWT)", [
+    "auth": ("Authentication (default creds/weak policy/JWT/session)", [
         "default_credentials", "broken_authentication", "registration_abuse", "password_reset", "jwt",
+        "session_security",
     ]),
     "crypto": ("Cryptography (TLS/secrets exposure)", [
         "tls_config", "client_secrets", "js_secret_scan",
     ]),
-    "misconfiguration": ("Security Misconfiguration (headers/methods/errors/host)", [
+    "misconfiguration": ("Security Misconfiguration (headers/methods/errors/host/WAF)", [
         "security_headers", "cookie_flags", "http_methods",
         "verbose_errors", "host_header", "subdomain_takeover",
-        "websocket", "cache_poisoning", "obscure_files",
+        "websocket", "cache_poisoning", "obscure_files", "waf_bypass",
     ]),
     "components": ("Vulnerable & Outdated Components", [
         "outdated_components",

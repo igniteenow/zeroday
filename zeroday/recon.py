@@ -99,6 +99,54 @@ def fingerprint_body(body: str) -> list[str]:
     return tech
 
 
+# Session-cookie naming conventions betray the runtime — the fastest passive
+# stack fingerprint there is (a human pentester reads these before anything).
+COOKIE_TECH = {
+    "jsessionid": "Java (Servlet/Tomcat/Jetty)",
+    "phpsessid": "PHP",
+    "asp.net_sessionid": "ASP.NET (IIS/Windows)",
+    "aspsessionid": "Classic ASP (IIS/Windows)",
+    "connect.sid": "Node.js (Express)",
+    "laravel_session": "Laravel (PHP)",
+    "_rails_session": "Ruby on Rails",
+    "ci_session": "CodeIgniter (PHP)",
+    "sessionid": "Django/Flask-style session",
+    "wp-settings": "WordPress (PHP)",
+    "laravel_token": "Laravel (PHP)",
+}
+
+
+def fingerprint_cookies(cookie_names: list[str]) -> list[str]:
+    """Map session-cookie names to the runtime that issued them."""
+    tech: list[str] = []
+    for name in cookie_names:
+        nl = name.lower()
+        for convention, label in COOKIE_TECH.items():
+            if nl == convention or nl.startswith(convention):
+                tech.append(label)
+    return list(dict.fromkeys(tech))
+
+
+def os_hint(headers: dict[str, str], tech: list[str]) -> str | None:
+    """Best-effort server-OS call from Server/X-Powered-By headers and the
+    runtime fingerprint. Returns e.g. 'Windows' / 'Linux (Ubuntu)' or None."""
+    server = " ".join(str(headers.get(k, "")) for k in
+                      ("Server", "server", "X-Powered-By", "x-powered-by"))
+    low = server.lower()
+    if re.search(r"microsoft-iis|win32|win64|windows", low):
+        return "Windows"
+    if "asp.net" in low or any("ASP.NET" in t or "Classic ASP" in t for t in tech):
+        return "Windows"  # IIS implies Windows
+    m = re.search(r"\((ubuntu|debian|centos|red hat|redhat|fedora|freebsd|unix)\)", low)
+    if m:
+        distro = m.group(1)
+        return "FreeBSD" if distro == "freebsd" else (
+            "Unix" if distro == "unix" else f"Linux ({distro.title()})")
+    if re.search(r"ubuntu|debian|centos|red hat|fedora", low):
+        return "Linux"
+    return None
+
+
 def get_tls_cert(host: str, port: int = 443, timeout: float = 5.0) -> dict | None:
     """Return cert subject/issuer/SANs via a raw TLS handshake (no HTTP)."""
     try:
@@ -132,6 +180,13 @@ def recon(client: HttpClient) -> tuple[list[Finding], dict]:
     info["headers"] = dict(resp.headers)
     info["tech"] = fingerprint_headers(dict(resp.headers))
     info["tech"] += fingerprint_body(resp.text)
+    # Cookie-convention stack fingerprint + OS call (Windows vs Linux & co.).
+    cookie_names = [c.name for c in getattr(resp, "cookies", []) or []]
+    set_cookie = resp.headers.get("Set-Cookie") or resp.headers.get("set-cookie") or ""
+    cookie_names += [p.split("=", 1)[0].strip() for p in set_cookie.split(",") if "=" in p]
+    info["tech"] += fingerprint_cookies(cookie_names)
+    info["tech"] = list(dict.fromkeys(info["tech"]))
+    info["os"] = os_hint(info["headers"], info["tech"])
 
     # TLS cert fingerprinting.
     split = urlsplit(client.base_url)

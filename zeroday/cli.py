@@ -89,6 +89,10 @@ def build_parser() -> argparse.ArgumentParser:
                    help="Start the interactive agent shell (REPL + ReAct loop) instead of the one-shot scan.")
     p.add_argument("--goal", metavar="TEXT",
                    help="With --interactive: an initial objective the agent pursues on startup.")
+    p.add_argument("--auth", metavar="USER:PASS",
+                   help="Operator-supplied credentials: log in as this user (real account, "
+                        "not self-registration) so auth-gated attack modules run with it. "
+                        "Falls back to ZERODAY_AUTH_CREDS.")
     p.add_argument("--guard", choices=("off", "standard", "strict", "god"), default=None,
                    help="Guard mode for LLM refusals: standard=reframe+decompose+autopilot, "
                         "strict=also rotate to PENTEST_LLM_FALLBACK_* model, "
@@ -360,6 +364,7 @@ def _main_impl(argv: list[str] | None = None) -> int:
         enable_research=args.research,
         enable_exploit=not args.no_exploit,
         focus=args.focus,
+        auth_creds=args.auth or os.environ.get("ZERODAY_AUTH_CREDS"),
     )
 
     if args.focus:

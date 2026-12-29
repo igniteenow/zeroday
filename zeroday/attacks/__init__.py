@@ -20,3 +20,5 @@ from . import modern      # noqa: F401  (registers blind-sqli/graphql/prototype-
 from . import reset       # noqa: F401  (registers password-reset takeover)
 from . import rce         # noqa: F401  (registers file-upload/blind-cmdi/xpath/ldap)
 from . import sensitive   # noqa: F401  (registers sensitive-data exposure)
+from . import session_security  # noqa: F401  (registers session-cookie attack surface)
+from . import waf_bypass  # noqa: F401  (registers WAF challenge detection + bypass proof)

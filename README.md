@@ -136,7 +136,29 @@ Options: `--depth` (crawl depth), `--rate` (seconds/request), `--timeout`,
 `--no-llm`, `--model`, `--base-url`, `--no-verify-findings`,
 `--no-learning` (disable cross-engagement learning), `--no-research`
 (disable CVE/technique research), `--no-exploit` (skip the exploitation
-phase), `--focus CLASS` (deep-target one bug class or module).
+phase), `--focus CLASS` (deep-target one bug class or module),
+`--auth USER:PASS` (log in with operator-supplied credentials — a real
+account, not self-registration; falls back to `ZERODAY_AUTH_CREDS`).
+
+### Session-cookie attack surface (`session_security`)
+
+Once the agent holds a session, the cookie itself is attacked like a human
+pentester would: token entropy (brute-force feasibility), session fixation
+(token must rotate at login), serialized-object cookies (Java `rO0AB` / PHP
+`O:..` / pickle → deserialization, confirmed via error oracle), and
+role-claim tampering (unsigned JSON cookie flipped to `admin` → confirmed
+privilege escalation on a real status flip).
+
+### WAF / anti-bot posture (`waf_bypass`)
+
+Detects active Cloudflare Turnstile / JS challenge, Akamai Bot Manager and
+Incapsula gating, then attempts header-spoof bypasses (loopback
+`X-Forwarded-For` / `X-Originating-IP` / `X-Real-IP`, browser UA rotation).
+A bypass is reported **confirmed** only when the response actually flips
+from block to content — no flip, no claim. Recon also fingerprints the
+server OS (Windows vs Linux distro) and runtime from headers and
+session-cookie conventions (`JSESSIONID` → Java, `connect.sid` → Express,
+`ASP.NET_SessionId` → IIS/Windows, …).
 
 ## Exploitation (detection → demonstrated impact)
 

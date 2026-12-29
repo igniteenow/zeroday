@@ -108,6 +108,7 @@ class PentestAgent:
         enable_research: bool = True,
         enable_exploit: bool = True,
         focus: str | None = None,
+        auth_creds: str | None = None,
     ) -> None:
         self.target = target
         self.client = HttpClient(target, rate_limit=rate_limit, timeout=timeout, verify_tls=verify_tls)
@@ -132,6 +133,9 @@ class PentestAgent:
         # Deep-target mode: a bug-class key from taxonomy.TAXONOMY or a single
         # module name; when set, the attack plan is restricted to that class.
         self.focus = focus
+        # Operator-supplied credentials ("user:pass") — login as a real user
+        # instead of relying on self-registration alone.
+        self.auth_creds = auth_creds
         self.browser: Browser | None = Browser(target) if enable_browser else None
         self.session: Session | None = None
         self.findings: list[Finding] = []
@@ -336,6 +340,17 @@ class PentestAgent:
                   f"{' (JWT held)' if self.session.jwt else ''}")
         else:
             print("    [auth] no authenticated session (auth modules run unauthenticated)")
+        # Operator-supplied credentials (--auth / ZERODAY_AUTH_CREDS): log in as
+        # the real user when self-registration didn't get us in.
+        if not self.session.authenticated and self.auth_creds:
+            from .authn import login_as_user
+            user, _, pw = self.auth_creds.partition(":")
+            if pw and login_as_user(self.client, self.session, user, pw, endpoints):
+                self.session.apply_to_client()
+                self.client.set_auth_headers(self.session.auth_headers)
+                print(f"    [auth] logged in with operator credentials as {user}")
+            else:
+                print("    [auth] operator credentials rejected by every login shape")
         return enum_findings, endpoints, surface
 
     def plan_phase(self):
