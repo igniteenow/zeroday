@@ -103,7 +103,52 @@ Options: `--depth` (crawl depth), `--rate` (seconds/request), `--timeout`,
 `--waves N` (iterative attack waves, default 2), `--no-toolchain`, `--llm` /
 `--no-llm`, `--model`, `--base-url`, `--no-verify-findings`,
 `--no-learning` (disable cross-engagement learning), `--no-research`
-(disable CVE/technique research).
+(disable CVE/technique research), `--no-exploit` (skip the exploitation
+phase), `--focus CLASS` (deep-target one bug class or module).
+
+## Exploitation (detection → demonstrated impact)
+
+A scanner stops at "the vulnerability exists". zeroday doesn't: after the
+attack waves and chaining, the **exploitation phase** escalates every
+*confirmed* finding one authorized step further and reports only what it
+actually observes — never "potential impact" prose:
+
+- **Error-based SQLi → database extraction.** Discovers the breakout context
+  (quote/paren closer) by trial, walks `ORDER BY` to the true column count,
+  finds a printable UNION column with a URL-echo-proof canary (borrowing the
+  shape of a real row when the app post-processes results), enumerates the
+  schema, and dumps a bounded set of credential rows (capped — impact proof,
+  not a bulk dump).
+- **SSTI → remote code execution.** Engine-targeted payloads (Jinja2, Twig,
+  Pug, EJS, Freemarker) execute a canary command server-side; reported only
+  when the evaluated output renders.
+- **Command injection → proven execution.** `id` output capture, with a
+  timing-differential proof when there is no output channel (blind).
+- **SQLi auth bypass → account takeover.** Re-runs the bypass, then reads a
+  privileged endpoint with the issued session token.
+- **Stored/reflected XSS → session-theft capability.** The payload phones
+  home to a local listener while a real headless browser renders the page;
+  the callback is the same channel `document.cookie` would ride.
+
+Every escalation is linked to the finding it escalated (`escalates:<title>`)
+and is fail-closed: if the impact can't be demonstrated, the original
+finding stands alone and no escalation is emitted. Disable with
+`--no-exploit`.
+
+## Deep-target mode (`--focus`)
+
+Concentrate the whole engine — recon through exploitation — on one bug
+class (`injection`, `xss`, `access_control`, `file_access`, `auth`,
+`crypto`, `misconfiguration`, `components`, `integrity`, `ssrf`,
+`business_logic`, `api`) or a single module name:
+
+```bash
+zeroday https://target.example.com --focus injection
+zeroday https://target.example.com --focus sqli
+```
+
+The coverage ledger stays honest: out-of-focus modules are recorded as
+not-run, not as tested-and-clean.
 
 ## Run it as an agent (interactive / ReAct), not a harness
 

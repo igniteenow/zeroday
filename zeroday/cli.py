@@ -55,6 +55,15 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--no-race", action="store_true", help="Skip race-condition probes.")
     p.add_argument("--no-browser", action="store_true", help="Skip headless-browser probes (DOM XSS / client-side).")
     p.add_argument("--waves", type=int, default=2, help="Iterative attack waves (plan->attack->pivot). Default 2.")
+    p.add_argument("--focus", metavar="CLASS",
+                   help="Deep-target one bug class (injection, xss, access_control, "
+                        "file_access, auth, crypto, misconfiguration, components, "
+                        "integrity, ssrf, business_logic, api) or a single module name. "
+                        "The whole engine — recon through exploitation — concentrates "
+                        "on that class.")
+    p.add_argument("--no-exploit", action="store_true",
+                   help="Skip the exploitation phase (escalating confirmed findings "
+                        "to demonstrated impact: SQLi->dump, SSTI->RCE, etc.).")
 
     llm = p.add_mutually_exclusive_group()
     llm.add_argument("--llm", action="store_true", dest="llm_enable", help="Force the LLM reasoning layer on (requires PENTEST_LLM_API_KEY).")
@@ -324,7 +333,18 @@ def main(argv: list[str] | None = None) -> int:
         verify_findings=args.verify_findings,
         enable_learning=args.learning,
         enable_research=args.research,
+        enable_exploit=not args.no_exploit,
+        focus=args.focus,
     )
+
+    if args.focus:
+        from .taxonomy import TAXONOMY
+        from .attack import module_names
+        valid = set(TAXONOMY) | set(module_names())
+        if args.focus not in valid:
+            print(f"error: --focus must be a bug class {sorted(TAXONOMY)} "
+                  f"or a module name (got {args.focus!r})", file=sys.stderr)
+            return 2
 
     if args.watch:
         from .daemon import WatchDaemon, parse_interval

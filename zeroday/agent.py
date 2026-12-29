@@ -106,6 +106,8 @@ class PentestAgent:
         verify_findings: bool = False,
         enable_learning: bool = True,
         enable_research: bool = True,
+        enable_exploit: bool = True,
+        focus: str | None = None,
     ) -> None:
         self.target = target
         self.client = HttpClient(target, rate_limit=rate_limit, timeout=timeout, verify_tls=verify_tls)
@@ -124,6 +126,12 @@ class PentestAgent:
         self.verify_findings = verify_findings
         self.enable_learning = enable_learning
         self.enable_research = enable_research
+        # Exploitation: escalate confirmed findings to demonstrated impact
+        # (SQLi->dump, SSTI->RCE, CMDi->exec, XSS->session theft).
+        self.enable_exploit = enable_exploit
+        # Deep-target mode: a bug-class key from taxonomy.TAXONOMY or a single
+        # module name; when set, the attack plan is restricted to that class.
+        self.focus = focus
         self.browser: Browser | None = Browser(target) if enable_browser else None
         self.session: Session | None = None
         self.findings: list[Finding] = []
@@ -194,6 +202,12 @@ class PentestAgent:
         # (bounded impact proofs), then compose multi-bug chains — the tiny
         # bugs that, together, make the big one.
         self.chain_phase()
+
+        # Exploitation: escalate every confirmed finding to demonstrated
+        # impact — dump the schema behind the SQLi, execute code behind the
+        # SSTI, prove the session theft behind the XSS. A scanner reports the
+        # door is unlocked; a pentester walks through it.
+        self.exploit_phase()
 
         return self.finalize()
 
@@ -368,6 +382,18 @@ class PentestAgent:
             tuned = [f"{m}x{w}" for m, w in sorted(learned.items()) if w != 1.0]
             if tuned:
                 print(f"    [learn] history-informed priorities: {', '.join(tuned[:6])}")
+        # Deep-target mode: restrict the plan to the focused bug class (or
+        # single module). Coverage honesty is preserved — the ledger records
+        # every other module as not_run with reason "out of focus".
+        if self.focus:
+            from .taxonomy import TAXONOMY
+            if self.focus in TAXONOMY:
+                allowed = set(TAXONOMY[self.focus][1])
+            else:
+                allowed = {self.focus}
+            plan = [s for s in plan if s.module in allowed]
+            print(f"    [focus] deep-targeting '{self.focus}': "
+                  f"{len(plan)} module(s) in scope")
         self._store_trace(reasoning, hypotheses, plan, decision)
         return plan
 
@@ -422,6 +448,32 @@ class PentestAgent:
         else:
             print("    [chain] no impact proven beyond detection")
         return impacts + composed
+
+    def exploit_phase(self) -> list[Finding]:
+        """Escalate confirmed findings to demonstrated impact.
+
+        This is the difference between a scanner and a pentester: SQLi becomes
+        a dumped credential table, SSTI becomes remote code execution, command
+        injection becomes proven OS execution (output or timing), auth bypass
+        becomes an account takeover with privileged-API proof, and XSS becomes
+        a real-browser execution + outbound-callback (session-theft) proof.
+        Fail-closed: an escalation is reported only when its impact is actually
+        observed; otherwise the original finding stands alone.
+        """
+        if not self.enable_exploit:
+            return []
+        self._phase("exploit", "Exploitation: escalate confirmed findings to impact")
+        from .exploit import exploit_findings
+        escalations = exploit_findings(
+            self.client, list(self.findings),
+            session=self.session, browser=self.browser,
+        )
+        self.findings.extend(escalations)
+        for e in escalations:
+            print(f"    [exploit] {e.title}")
+        if not escalations:
+            print("    [exploit] no escalation landed (original findings stand)")
+        return escalations
 
     def finalize(self) -> dict:
         """Dedupe, attach PoCs, write reports, and return the result dict."""
