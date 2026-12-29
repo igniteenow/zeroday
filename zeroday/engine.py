@@ -302,7 +302,7 @@ class DecisionEngine:
     """Scores hypotheses and emits an ordered attack plan."""
 
     def plan(self, hypotheses: list[Hypothesis], info: dict | None = None,
-             max_modules: int = 60,
+             max_modules: int = 200,
              learned_weights: dict[str, float] | None = None) -> list[PlanStep]:
         steps: dict[str, PlanStep] = {}
         weights = learned_weights or {}

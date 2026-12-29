@@ -29,28 +29,31 @@ TAXONOMY: dict[str, tuple[str, list[str]]] = {
         "sqli", "blind_sqli", "json_sqli", "nosql_injection",
         "command_injection", "blind_command_injection", "ssti",
         "xxe", "ldap_injection", "xpath_injection", "crlf", "sjs_injection",
-        "prototype_pollution",
+        "prototype_pollution", "xxe_upload", "nosql_body", "login_harvest",
+        "ssti_auth",
     ]),
     "xss": ("Cross-Site Scripting (reflected/DOM/client)", [
-        "reflected_xss", "dom_xss", "stored_xss",
+        "reflected_xss", "dom_xss", "stored_xss", "reflected_xss_html",
+        "header_xss", "api_xss",
     ]),
     "access_control": ("Broken Access Control (IDOR/admin/CORS/CSRF/redirect)", [
         "idor", "idor_auth", "admin_access", "cors", "csrf",
         "open_redirect", "client_redirect", "mass_assignment",
+        "redirect_allowlist", "feedback_forgery",
     ]),
     "file_access": ("File Access & Upload (traversal/upload RCE)", [
-        "path_traversal", "file_upload_rce",
+        "path_traversal", "file_upload_rce", "upload_abuse",
     ]),
     "auth": ("Authentication (default creds/weak policy/JWT)", [
         "default_credentials", "broken_authentication", "registration_abuse", "password_reset", "jwt",
     ]),
     "crypto": ("Cryptography (TLS/secrets exposure)", [
-        "tls_config", "client_secrets",
+        "tls_config", "client_secrets", "js_secret_scan",
     ]),
     "misconfiguration": ("Security Misconfiguration (headers/methods/errors/host)", [
         "security_headers", "cookie_flags", "http_methods",
         "verbose_errors", "host_header", "subdomain_takeover",
-        "websocket", "cache_poisoning",
+        "websocket", "cache_poisoning", "obscure_files",
     ]),
     "components": ("Vulnerable & Outdated Components", [
         "outdated_components",

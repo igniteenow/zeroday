@@ -50,14 +50,17 @@ def test_disabled_flags_mark_not_applicable():
               if n != "dom_xss"}
     matrix = coverage_matrix(ledger, enable_browser=False)
     assert matrix["xss"]["state"] == "tested"
-    # dom_xss excluded from applicable; reflected_xss + stored_xss remain
-    # (stored_xss plants canaries over HTTP — no browser required).
-    assert matrix["xss"]["modules"] == 2
+    # dom_xss excluded from applicable; the five HTTP-only xss modules remain
+    # (reflected/stored/header/api variants plant canaries over HTTP — no
+    # browser required).
+    assert matrix["xss"]["modules"] == 5
 
-    # With BOTH xss modules unrun and the browser disabled, the class is
-    # honestly untested — dom_xss does not count against it.
+    # With ALL applicable xss modules unrun and the browser disabled, the class
+    # is honestly untested — dom_xss does not count against it.
+    from zeroday.taxonomy import TAXONOMY as _T
+    xss_applicable = set(_T["xss"][1])  # every xss module, incl. dom_xss
     ledger2 = {n: {"runs": 1, "findings": 0} for n in module_names()
-               if n not in ("dom_xss", "reflected_xss", "stored_xss")}
+               if n not in xss_applicable}
     matrix2 = coverage_matrix(ledger2, enable_browser=False)
     assert matrix2["xss"]["state"] == "untested"
 

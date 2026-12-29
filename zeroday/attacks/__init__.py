@@ -12,6 +12,7 @@ from . import authz       # noqa: F401  (registers authenticated IDOR / mass ass
 from . import broken_auth # noqa: F401  (registers broken-authentication proofs)
 from . import browser     # noqa: F401  (registers DOM XSS / client secrets / client redirect)
 from . import core        # noqa: F401  (registers the classic probe set)
+from . import depth       # noqa: F401  (registers deep per-class modules)
 from . import infrastructure  # noqa: F401  (registers subdomain-takeover/csrf/websocket/cache-poisoning)
 from . import injection   # noqa: F401  (registers nosqli/ssti/cmdi/xxe/crlf/host-header)
 from . import logic       # noqa: F401  (registers business-logic/registration-abuse/stored-xss)
