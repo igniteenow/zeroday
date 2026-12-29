@@ -135,10 +135,39 @@ class Browser:
         self._page = None
         self._available: bool | None = None
         self._console: list[str] = []
+        self._executor = None  # set when a running asyncio loop forces thread mode
+
+    # ------------------------------------------------------- thread dispatch
+    # Playwright's sync API refuses to run while an asyncio loop owns the
+    # current thread (the engagement pipeline has one). When that happens we
+    # park the whole browser session on a dedicated worker thread — every
+    # public method dispatches there. Internal call sites use the *_sync
+    # variants to avoid re-dispatch deadlocks.
+
+    @staticmethod
+    def _loop_running() -> bool:
+        try:
+            import asyncio
+            asyncio.get_running_loop()
+            return True
+        except Exception:
+            return False
+
+    def _dispatch(self, fn, *args):
+        if self._executor is not None:
+            return self._executor.submit(fn, *args).result()
+        if self._loop_running():
+            import concurrent.futures
+            self._executor = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+            return self._executor.submit(fn, *args).result()
+        return fn(*args)
 
     # ------------------------------------------------------------ lifecycle
 
     def _ensure(self) -> bool:
+        return self._dispatch(self._ensure_sync)
+
+    def _ensure_sync(self) -> bool:
         """Launch the browser once; return False (and stay quiet) if impossible."""
         if self._browser is not None:
             return True
@@ -149,24 +178,41 @@ class Browser:
         except Exception:
             self._available = False
             return False
-        try:
-            self._pw = sync_playwright().start()
-            launched = None
-            # Own browser first: the bundled Chromium is the agent's browser,
-            # independent of the host OS. System channels are the fallback.
-            for channel in (None, "msedge", "chrome"):  # None = bundled chromium
-                try:
-                    kw = {"headless": True}
-                    if channel:
-                        kw["channel"] = channel
-                    launched = self._pw.chromium.launch(**kw)
+        last_err: Exception | None = None
+        # Under engagement load the first launch can time out — retry once.
+        for _attempt in range(2):
+            try:
+                self._pw = sync_playwright().start()
+                launched = None
+                # Own browser first: the bundled Chromium is the agent's browser,
+                # independent of the host OS. System channels are the fallback.
+                for channel in (None, "msedge", "chrome"):  # None = bundled chromium
+                    try:
+                        kw = {"headless": True}
+                        if channel:
+                            kw["channel"] = channel
+                        launched = self._pw.chromium.launch(**kw)
+                        break
+                    except Exception as e:
+                        last_err = e
+                        continue
+                if launched is not None:
+                    self._browser = launched
                     break
+            except Exception as e:
+                last_err = e
+                try:
+                    if self._pw is not None:
+                        self._pw.stop()
                 except Exception:
-                    continue
-            if launched is None:
-                self._available = False
-                return False
-            self._browser = launched
+                    pass
+                self._pw = None
+        if self._browser is None:
+            print(f"    [browser] unavailable — {type(last_err).__name__ if last_err else 'unknown'}: "
+                  f"{str(last_err)[:120] if last_err else ''}")
+            self._available = False
+            return False
+        try:
             ctx = self._browser.new_context(ignore_https_errors=True)
             self._page = ctx.new_page()
             self._page.set_default_timeout(self.timeout_ms)
@@ -190,6 +236,9 @@ class Browser:
     # ------------------------------------------------------------ primitives
 
     def _goto(self, url: str, settle_ms: int = 2000, fresh: bool = False) -> bool:
+        return self._dispatch(self._goto_sync, url, settle_ms, fresh)
+
+    def _goto_sync(self, url: str, settle_ms: int = 2000, fresh: bool = False) -> bool:
         try:
             self._page.add_init_script(_INSTRUMENT)
         except Exception:
@@ -217,6 +266,9 @@ class Browser:
         return True
 
     def evaluate(self, js: str):
+        return self._dispatch(self._evaluate_sync, js)
+
+    def _evaluate_sync(self, js: str):
         try:
             return self._page.evaluate(js)
         except Exception:
@@ -235,6 +287,14 @@ class Browser:
             return {}
 
     def close(self) -> None:
+        if self._executor is not None:
+            self._executor.submit(self._close_sync).result()
+            self._executor.shutdown(wait=False)
+            self._executor = None
+            return
+        self._close_sync()
+
+    def _close_sync(self) -> None:
         try:
             if self._browser is not None:
                 self._browser.close()
@@ -247,6 +307,9 @@ class Browser:
     # ------------------------------------------------------------ detection
 
     def detect_dom_xss(self, surface: list[dict]) -> list[Finding]:
+        return self._dispatch(self._detect_dom_xss_sync, surface)
+
+    def _detect_dom_xss_sync(self, surface: list[dict]) -> list[Finding]:
         """Return DOM XSS findings with execution proof where possible.
 
         Two-phase and navigation-efficient:
@@ -255,7 +318,7 @@ class Browser:
         2. **Execution** — for each reflecting (route, param), replay with an
            execution canary and look for the fired callback.
         """
-        if not self.available:
+        if not self._ensure_sync():
             return []
         findings: list[Finding] = []
 
@@ -283,8 +346,8 @@ class Browser:
             route = path.lstrip("/")
             for form in (f"/#/{route}", f"/{route}"):
                 self._console.clear()
-                self._goto(f"{self.base_url}{form}?{qs}")
-                sinks = self.evaluate("window.__ROBO_SINKS__") or []
+                self._goto_sync(f"{self.base_url}{form}?{qs}")
+                sinks = self._evaluate_sync("window.__ROBO_SINKS__") or []
                 data = "".join((x.get("data") or "") for x in sinks if isinstance(x, dict))
                 hits = [p for p, m in markers.items()
                         if m in data and (path, p) not in reflecting]
@@ -307,9 +370,9 @@ class Browser:
                 qs = urlencode({param: payload})
                 for form in (f"/#/{route}", f"/{route}"):
                     self._console.clear()
-                    self._goto(f"{self.base_url}{form}?{qs}")
+                    self._goto_sync(f"{self.base_url}{form}?{qs}")
                     fired = f"__ROBO_XSS_CONFIRMED_{tok}__" in "\n".join(self._console)
-                    flag = self.evaluate("window.__ROBO_XSS_HIT__")
+                    flag = self._evaluate_sync("window.__ROBO_XSS_HIT__")
                     if fired or flag == tok:
                         executed = True
                         break
@@ -362,13 +425,16 @@ class Browser:
         return findings
 
     def scan_client_secrets(self, pages: list[str]) -> list[Finding]:
+        return self._dispatch(self._scan_client_secrets_sync, pages)
+
+    def _scan_client_secrets_sync(self, pages: list[str]) -> list[Finding]:
         """Scan client-side storage on visited pages for embedded secrets."""
-        if not self.available:
+        if not self._ensure_sync():
             return []
         findings: list[Finding] = []
         targets = pages or [self.base_url + "/"]
         for url in targets[:10]:
-            self._goto(url)
+            self._goto_sync(url)
             store = self._storage()
             blobs: list[tuple[str, str]] = []
             for scope, obj in (("localStorage", store.get("localStorage", {})),
@@ -400,8 +466,11 @@ class Browser:
         return findings
 
     def detect_client_redirect(self, surface: list[dict]) -> list[Finding]:
+        return self._dispatch(self._detect_client_redirect_sync, surface)
+
+    def _detect_client_redirect_sync(self, surface: list[dict]) -> list[Finding]:
         """Detect open redirects that only a JS engine triggers."""
-        if not self.available:
+        if not self._ensure_sync():
             return []
         findings: list[Finding] = []
         evil = "https://evil.example.com/"
@@ -418,7 +487,7 @@ class Browser:
                     continue
                 seen.add(key)
                 url = f"{self.base_url}{path}?{urlencode({p: evil})}"
-                self._goto(url)
+                self._goto_sync(url)
                 try:
                     final = self._page.url
                 except Exception:

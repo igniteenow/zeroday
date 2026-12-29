@@ -30,7 +30,7 @@ TAXONOMY: dict[str, tuple[str, list[str]]] = {
         "command_injection", "blind_command_injection", "ssti",
         "xxe", "ldap_injection", "xpath_injection", "crlf", "sjs_injection",
         "prototype_pollution", "xxe_upload", "nosql_body", "login_harvest",
-        "data_export_injection",
+        "data_export_injection", "ephemeral_accountant",
         "ssti_auth",
     ]),
     "xss": ("Cross-Site Scripting (reflected/DOM/client)", [
@@ -41,16 +41,18 @@ TAXONOMY: dict[str, tuple[str, list[str]]] = {
         "idor", "idor_auth", "admin_access", "cors", "csrf",
         "open_redirect", "client_redirect", "mass_assignment",
         "redirect_allowlist", "feedback_forgery", "endpoint_behavior",
-        "hidden_seasonal_product",
+        "hidden_seasonal_product", "data_export_theft",
     ]),
     "file_access": ("File Access & Upload (traversal/upload RCE)", [
         "path_traversal", "file_upload_rce", "upload_abuse",
-        "forbidden_file_retrieval", "decode_and_follow", "zip_slip",
+        "forbidden_file_retrieval", "decode_and_follow", "zip_slip", "zip_slip_legal",
     ]),
     "auth": ("Authentication (default creds/weak policy/JWT/session)", [
         "default_credentials", "broken_authentication", "registration_abuse", "password_reset", "jwt",
         "session_security", "captcha_bypass", "registration_abuse_extra",
-        "credential_lore", "security_question_reset",
+        "credential_lore", "security_question_reset", "lore_reset_extended",
+        "password_change_no_current", "oauth_derived_password",
+        "source_informed_logins", "twofactor_theft",
     ]),
     "crypto": ("Cryptography (TLS/secrets exposure)", [
         "tls_config", "client_secrets", "js_secret_scan", "log_credential_harvest",
@@ -61,18 +63,20 @@ TAXONOMY: dict[str, tuple[str, list[str]]] = {
         "verbose_errors", "host_header", "subdomain_takeover",
         "websocket", "cache_poisoning", "obscure_files", "waf_bypass",
         "error_response_intel", "hidden_routes", "policy_surface", "missing_encoding",
+        "browser_finishers", "cross_site_imaging",
     ]),
     "components": ("Vulnerable & Outdated Components", [
-        "outdated_components",
+        "outdated_components", "typosquat_informer",
     ]),
     "integrity": ("Software & Data Integrity (deserialization/smuggling)", [
-        "deserialization", "smuggling",
+        "deserialization", "smuggling", "yaml_bomb",
     ]),
     "ssrf": ("Server-Side Request Forgery", [
         "ssrf",
     ]),
     "business_logic": ("Business Logic (price tampering/race conditions)", [
         "logic_flaws", "business_logic", "race_condition", "feedback_rigging",
+        "coupon_minting",
     ]),
     "api": ("API Security (GraphQL/excessive data)", [
         "graphql", "sensitive_data", "api_only_xss",

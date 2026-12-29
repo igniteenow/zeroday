@@ -141,7 +141,7 @@ CHALLENGE_SIGNATURES: dict[str, dict] = {
     "securityPolicyChallenge": {"patterns": [r"security policy published|security\.txt"], "note": "security.txt published"},
     "csafChallenge": {"patterns": [r"csaf security advisory"], "note": "CSAF advisory published"},
     "missingEncodingChallenge": {"patterns": [r"missing encoding|percent-encod"], "note": "Asset needs percent-encoding"},
-    "xssBonusChallenge": {"patterns": [r"firing payload: <iframe|iframe src=..javascript"], "note": "Bonus iframe payload"},
+    "xssBonusChallenge": {"patterns": [r"firing payload: <iframe|iframe src=..javascript|bonus payload fired"], "note": "Bonus iframe payload"},
     "fileWriteChallenge": {"patterns": [r"zip slip|archive traversal|arbitrary file write"], "note": "Arbitrary file write"},
     "resetPasswordJimChallenge": {"patterns": [r"security-question reset pwned: jim"], "note": "Jim reset via lore answer"},
     "resetPasswordBenderChallenge": {"patterns": [r"security-question reset pwned: bender"], "note": "Bender reset via lore answer"},
@@ -155,6 +155,22 @@ CHALLENGE_SIGNATURES: dict[str, dict] = {
     "loginAmyChallenge": {"patterns": [r"login amy@"], "note": "Amy via credential lore"},
     "loginRapperChallenge": {"patterns": [r"login mc\.safesearch"], "note": "Rapper via credential lore"},
     "loginSupportChallenge": {"patterns": [r"login support@"], "note": "Support via credential lore"},
+    "resetPasswordBjoernOwaspChallenge": {"patterns": [r"reset pwned: bjoern@owasp"], "note": "Bjoern OWASP reset (Zaya)"},
+    "oauthUserPasswordChallenge": {"patterns": [r"oauth-derived password login"], "note": "OAuth derived password"},
+    "changePasswordBenderChallenge": {"patterns": [r"password change accepted without current"], "note": "Bender password change w/o current"},
+    "typosquattingNpmChallenge": {"patterns": [r"typosquatted dependency.*epilogue-js"], "note": "epilogue-js disclosed"},
+    "typosquattingAngularChallenge": {"patterns": [r"typosquatted dependency.*ngy-cookie"], "note": "ngy-cookie disclosed"},
+    "ghostLoginChallenge": {"patterns": [r"ghost login"], "note": "Deleted account resurrected"},
+    "twoFactorAuthUnsafeSecretStorageChallenge": {"patterns": [r"2fa defeated|totp secret stolen"], "note": "TOTP secret stolen via SQLi"},
+    "ephemeralAccountantChallenge": {"patterns": [r"ephemeral accountant"], "note": "UNION-forged phantom user"},
+    "web3SandboxChallenge": {"patterns": [r"hidden route visited.*web3-sandbox"], "note": "Web3 sandbox found"},
+    "privacyPolicyProofChallenge": {"patterns": [r"hot-span trail"], "note": "Privacy policy trail followed"},
+    "dlpPasswordSprayingChallenge": {"patterns": [r"credentials? recovered from exposed access log", r"login j12934@"], "note": "DLP creds"},
+    "exposedCredentialsChallenge": {"patterns": [r"login testing@"], "note": "Testing creds"},
+    "dataExportChallenge": {"patterns": [r"gdpr data theft"], "note": "GDPR export IDOR"},
+    "manipulateClockChallenge": {"patterns": [r"self-minted coupon"], "note": "Minted coupon"},
+    "yamlBombChallenge": {"patterns": [r"yaml bomb accepted"], "note": "YAML bomb"},
+    "svgInjectionChallenge": {"patterns": [r"cross-site imaging|svg"], "note": "Cross-site imaging"},
     # "Vulnerable Infrastructure": access the misplaced IaC files — our
     # Terraform/IaC exposure finding is exactly that proof.
     "vulnerableDockerImageChallenge": {"patterns": [r"misplaced iac files|infrastructure/terraform"], "note": "Misplaced IaC files accessed"},
@@ -233,19 +249,15 @@ CHALLENGE_SIGNATURES: dict[str, dict] = {
 # happens to match.
 _NON_SCANNER_CHALLENGES = {
     "tokenSaleChallenge", "nftUnlockChallenge", "nftMintChallenge",
-    "web3WalletChallenge", "web3SandboxChallenge", "blockchainChallenge",
-    "hiddenImageChallenge", "privacyPolicyProofChallenge",
-    "typosquattingAngularChallenge",
-    "typosquattingNpmChallenge", "continueCodeChallenge",
-    "forgedFeedbackChallenge", "manipulateClockChallenge",
+    "web3WalletChallenge", "blockchainChallenge",
+    "hiddenImageChallenge",
+    "continueCodeChallenge",
+    "forgedFeedbackChallenge",
     "chatbotPromptInjectionChallenge",
     "chatbotGreedyInjectionChallenge", "aiDebuggingChallenge",
     "systemPromptExtractionChallenge", "passkeySignatureChallenge",
-    "passkeyCredentialOverwriteChallenge", "yamlBombChallenge",
-    "premiumPaywallChallenge", "ghostLoginChallenge",
-    "resetPasswordBjoernOwaspChallenge",
-    "oauthUserPasswordChallenge", "twoFactorAuthUnsafeSecretStorageChallenge",
-    "changePasswordBenderChallenge",
+    "passkeyCredentialOverwriteChallenge",
+    "premiumPaywallChallenge",
     "dlpPastebinDataLeakChallenge",
     "geoStalkingMetaChallenge", "geoStalkingVisualChallenge",
     "closeNotificationsChallenge",
@@ -271,15 +283,33 @@ def _match_findings(findings: list[dict]) -> dict[str, list[dict]]:
     return matched
 
 
-def score(findings: list[dict], challenges: list[dict]) -> dict:
-    """Produce the scorecard."""
+def fetch_app_truth(target: str) -> set[str] | None:
+    """Ask the TARGET which challenges it counts as solved — the app's own
+    scoreboard is the ground truth; our mapping is only a proxy. Returns the
+    set of solved challenge keys, or None when the target doesn't expose one."""
+    import urllib.request
+    try:
+        with urllib.request.urlopen(target.rstrip("/") + "/api/Challenges",
+                                    timeout=8) as resp:
+            data = json.loads(resp.read().decode("utf-8", "replace"))
+        return {c["key"] for c in data.get("data", []) if c.get("solved")}
+    except Exception:
+        return None
+
+
+def score(findings: list[dict], challenges: list[dict],
+          app_truth: set[str] | None = None) -> dict:
+    """Produce the scorecard. When the target's own scoreboard is available,
+    app-confirmed solves outrank our mapping (and stand alone even when our
+    signatures didn't catch the finding)."""
     matched = _match_findings(findings)
     challenge_keys = {c["key"] for c in challenges}
     total = len(challenges)
+    app_truth = (app_truth or set()) & challenge_keys
 
-    solved = [k for k in matched if k in challenge_keys]
-    proven = [k for k in solved if any(f.get("confidence") == "confirmed" for f in matched[k])]
-    suspected = [k for k in solved if k not in proven]
+    mapped = [k for k in matched if k in challenge_keys]
+    proven = [k for k in mapped if any(f.get("confidence") == "confirmed" for f in matched[k])]
+    solved = sorted(set(mapped) | app_truth)
 
     scanner_relevant = total - len(_NON_SCANNER_CHALLENGES & challenge_keys)
 
@@ -293,7 +323,14 @@ def score(findings: list[dict], challenges: list[dict]) -> dict:
 
     by_challenge = []
     for c in sorted(challenges, key=lambda c: (c["key"] not in solved, c["name"])):
-        status = "proven" if c["key"] in proven else ("suspected" if c["key"] in suspected else "missed")
+        if c["key"] in app_truth:
+            status = "app-confirmed"
+        elif c["key"] in proven:
+            status = "proven"
+        elif c["key"] in mapped:
+            status = "suspected"
+        else:
+            status = "missed"
         by_challenge.append({
             "key": c["key"], "name": c["name"], "category": c["category"],
             "status": status,
@@ -303,12 +340,13 @@ def score(findings: list[dict], challenges: list[dict]) -> dict:
     return {
         "total": total,
         "solved": len(solved),
-        "proven": len(proven),
-        "suspected": len(suspected),
+        "app_confirmed": len(app_truth),
+        "proven": len([k for k in solved if k in set(proven) | app_truth]),
+        "suspected": len([k for k in solved if k not in set(proven) | app_truth]),
         "missed": total - len(solved),
         "scanner_relevant": scanner_relevant,
         "coverage_pct": round(100.0 * len(solved) / total, 1) if total else 0.0,
-        "proven_pct": round(100.0 * len(proven) / total, 1) if total else 0.0,
+        "proven_pct": round(100.0 * len([k for k in solved if k in set(proven) | app_truth]) / total, 1) if total else 0.0,
         "scanner_relevant_coverage_pct": round(100.0 * len(solved) / scanner_relevant, 1) if scanner_relevant else 0.0,
         "by_category": [{"category": k, "solved": cat_solved[k], "total": v}
                         for k, v in sorted(cat_total.items())],
@@ -323,7 +361,9 @@ def _render(sc: dict) -> str:
     lines.append("=" * 66)
     lines.append(f"  Challenges total:            {sc['total']}")
     lines.append(f"  Scanner-relevant subset:     {sc['scanner_relevant']}")
-    lines.append(f"  SOLVED (mapped to a finding): {sc['solved']}  ({sc['coverage_pct']}% of total)")
+    lines.append(f"  SOLVED (mapped or app-confirmed): {sc['solved']}  ({sc['coverage_pct']}% of total)")
+    if sc.get("app_confirmed") is not None:
+        lines.append(f"    confirmed by TARGET ITSELF: {sc['app_confirmed']}  (the app's own scoreboard)")
     lines.append(f"    proven (reproducible PoC):  {sc['proven']}  ({sc['proven_pct']}% of total)")
     lines.append(f"    suspected:                  {sc['suspected']}")
     lines.append(f"  Missed:                      {sc['missed']}")
@@ -337,7 +377,7 @@ def _render(sc: dict) -> str:
     lines.append("")
     lines.append("Per challenge:")
     for c in sc["by_challenge"]:
-        mark = {"proven": "PROVEN", "suspected": "SUSPECT", "missed": "missed"}[c["status"]]
+        mark = {"app-confirmed": "APP-OK", "proven": "PROVEN", "suspected": "SUSPECT", "missed": "missed"}[c["status"]]
         note = f"  [{c['note']}]" if c["note"] else ""
         lines.append(f"  {mark:<8} {c['name']:<32} ({c['category']}){note}")
     lines.append("=" * 66)
@@ -355,7 +395,13 @@ def main(argv: list[str] | None = None) -> int:
     data = json.load(open(report_path, encoding="utf-8"))
     findings = data.get("findings", data)
     challenges = load_challenges(challenges_path)
-    sc = score(findings, challenges)
+    # Ground truth beats mapping: ask the target what it counts as solved.
+    target = (argv[3] if len(argv) > 3 else "") or data.get("target", "") or (data.get("info") or {}).get("target", "")
+    app_truth = fetch_app_truth(target) if target else None
+    if target and app_truth is None:
+        print("[benchmark] warning: could not reach target scoreboard at "
+              f"{target.rstrip('/')}/api/Challenges")
+    sc = score(findings, challenges, app_truth=app_truth)
     print(_render(sc))
     # Also emit machine-readable JSON beside the report.
     out = Path(report_path).with_suffix(".benchmark.json")

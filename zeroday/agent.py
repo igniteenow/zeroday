@@ -217,6 +217,7 @@ class PentestAgent:
 
         self.info["duration_s"] = round(_time.time() - _started, 1)
         self.info["requests_made"] = len(getattr(self.client, "transcript", []) or [])
+        self.info["target"] = self.target
         return self.finalize()
 
     # ------------------------------------------------------------ phases

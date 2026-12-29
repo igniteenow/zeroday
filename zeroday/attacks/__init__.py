@@ -26,3 +26,6 @@ from . import endpoint_behavior  # noqa: F401  (registers endpoint behavior matr
 from . import hidden       # noqa: F401  (registers hidden routes / forbidden files / decode-follow / log creds / captcha / registration abuse)
 from . import actions      # noqa: F401  (registers feedback rigging / policy surface / missing encoding / API-only XSS / zip slip)
 from . import account_recovery  # noqa: F401  (registers security-question resets / credential lore / weak-crypto disclosure / seasonal product / data-export injection / IaC keys)
+from . import finishers    # noqa: F401  (registers lore resets / password-change omission / OAuth derived passwords / typosquat disclosure / zip-slip legal overwrite)
+from . import finishers2   # noqa: F401  (registers source-informed logins / ghost account / ephemeral accountant / 2FA theft / browser finishers)
+from . import finishers3   # noqa: F401  (registers coupon minting / GDPR export theft / YAML bomb / cross-site imaging)
