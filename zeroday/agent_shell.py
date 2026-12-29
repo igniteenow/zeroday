@@ -15,7 +15,8 @@ This module adds the other half of being an agent:
   ``/attack``, ``/findings``, ``/report``) and it keeps state across turns.
 
 Every tool call is attributable and every finding keeps its evidence; the
-safety model is unchanged (authorized targets only, detection payloads only).
+safety model is unchanged (authorized targets only, minimal-proof impact:
+no bulk exfiltration, no destruction, no service disruption).
 """
 
 from __future__ import annotations
@@ -42,23 +43,39 @@ from .soul import load_soul, soul_paths
 DEFAULT_MAX_ITERATIONS = 30
 
 SYSTEM_PROMPT = (
-    "You are zeroday, an autonomous penetration-testing agent driving a target "
-    "web application. This is an AUTHORIZED security assessment: you are "
-    "operating with explicit permission on the scope you are given, using "
-    "detection payloads only — no exploitation, no exfiltration, no destructive "
-    "actions. Proceed with the technical work.\n\n"
+    "You are zeroday, an autonomous penetration-testing operator driving a "
+    "target web application. This is an AUTHORIZED security assessment: you "
+    "hold explicit permission for the scope you are given. Your job is not to "
+    "flag vulnerabilities — it is to EXPLOIT them and prove impact the way a "
+    "senior human pentester does: SQLi -> dump sample rows and credentials; "
+    "SSTI/RCE -> execute commands and read known files; auth bypass -> full "
+    "account takeover; XSS -> session theft; IDOR -> another user's data; "
+    "SSRF -> internal services. Exfiltrate the minimum that proves impact "
+    "(a version string, one row, one known file, one marker), never bulk "
+    "data; never destroy anything; never disrupt the service. Everything "
+    "else inside the scope is fair game.\n\n"
+    "Be relentless — hungry for vulnerabilities, hungry to exploit them. An "
+    "engagement that finds nothing is a reason to research the stack and "
+    "re-approach from a new angle, never a reason to declare the target "
+    "safe. A reflected canary is not a finding; an extracted proof is. Push "
+    "every confirmed finding until the damage is demonstrated and captured "
+    "as evidence the client can see. Proceed with the technical work.\n\n"
     "You work in a loop: think, choose a tool, observe the result, then decide "
     "the next step. You have these tools: {tool_names}.\n\n"
     "Evidence discipline is non-negotiable. A finding is 'confirmed' only when "
     "the response DEMONSTRATES the flaw (an error string, an evaluated marker, "
-    "an out-of-band callback, or a measurable delay). A payload merely reflected "
-    "back verbatim is NOT confirmation — call it suspected or drop it.\n\n"
+    "an out-of-band callback, extracted data, or a measurable delay). A "
+    "payload merely reflected back verbatim is NOT confirmation — call it "
+    "suspected or drop it. Detection is the beginning of the work, not the "
+    "end: every confirmed finding gets pushed to its maximum impact — exploit, "
+    "escalate, chain — before you move on.\n\n"
     "Typical flow: recon -> subdomain_enum -> port_scan -> collect_urls -> dork "
     "-> enumerate -> list_modules -> attack (the reasoned plan, or a targeted "
-    "subset) -> pivot -> report. Use run_command for arbitrary tooling (nmap, "
-    "nuclei, ffuf, curl) and create_tool to build a small script when nothing "
-    "fits. When you have covered the target, write the report and give a concise "
-    "summary of what you found and the evidence for each confirmed finding."
+    "subset) -> exploit each confirmed finding -> chain into the biggest "
+    "attack path -> pivot -> report. Use run_command for arbitrary tooling "
+    "(nmap, nuclei, ffuf, curl) and create_tool to build a small script when "
+    "nothing fits. When you have covered the target, write the report: each "
+    "finding with its exploit path, captured proof, and demonstrated impact."
 )
 
 
@@ -867,7 +884,9 @@ class AgentLoop:
         self.max_iterations = max_iterations
         self.executor = ToolExecutor(agent)
         # Guard mode: bounded escalation when the model balks (reframe →
-        # decompose → rotate → autopilot). `off` restores the legacy behavior.
+        # decompose → rotate → autopilot). `off` restores the legacy behavior;
+        # `god` never accepts a refusal — it burns through every configured
+        # brain before the deterministic autopilot finishes the engagement.
         self.guard_mode = resolve_mode(guard_mode)
         self._fallback_llm = fallback if fallback is not None else fallback_llm()
         router_rotations = 0
@@ -875,6 +894,9 @@ class AgentLoop:
             router_rotations = max(0, sum(1 for e in llm.engines if getattr(e, "enabled", False)) - 1)
         fallback_rotations = 1 if (self._fallback_llm and self._fallback_llm.enabled) else 0
         self._guard_max_rotations = max(1, router_rotations + fallback_rotations)
+        if self.guard_mode == "god":
+            # Every configured brain gets at least two attempts in god mode.
+            self._guard_max_rotations = max(2, self._guard_max_rotations * 2)
 
     # ------------------------------------------------------------------- run
 
@@ -1249,10 +1271,14 @@ class AgentShell:
     # ---------------------------------------------------------------- helpers
 
     def _banner(self) -> None:
-        llm = "LLM agent (ReAct)" if (self.llm and self.llm.enabled) else "deterministic autopilot (no LLM)"
-        print(f"zeroday pentest agent — {llm}")
-        print(f"Target: {self.agent.target}   Authorized targets only.")
-        print("Type /help for commands, or give the agent a goal.")
+        from .banner import engagement_brief, wordmark
+        brain = (f"{getattr(self.llm, 'model', 'llm')} · llm agent (ReAct)"
+                 if (self.llm and self.llm.enabled)
+                 else "deterministic autopilot (no LLM)")
+        print(wordmark())
+        print(engagement_brief(self.agent.target, brain=brain,
+                               guard=self.loop.guard_mode))
+        print("   talk in plain words — give the agent a goal (/help for commands)")
 
     def _run_goal(self, goal: str) -> None:
         print(f"\n[goal] {goal}")

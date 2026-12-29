@@ -89,10 +89,13 @@ def build_parser() -> argparse.ArgumentParser:
                    help="Start the interactive agent shell (REPL + ReAct loop) instead of the one-shot scan.")
     p.add_argument("--goal", metavar="TEXT",
                    help="With --interactive: an initial objective the agent pursues on startup.")
-    p.add_argument("--guard", choices=("off", "standard", "strict"), default=None,
+    p.add_argument("--guard", choices=("off", "standard", "strict", "god"), default=None,
                    help="Guard mode for LLM refusals: standard=reframe+decompose+autopilot, "
-                        "strict=also rotate to PENTEST_LLM_FALLBACK_* model, off=legacy "
-                        "2-strike fallback. Default standard (or PENTEST_GUARD).")
+                        "strict=also rotate to PENTEST_LLM_FALLBACK_* model, "
+                        "god=never accepts a refusal: full-authority directive, burns "
+                        "through every configured brain, deterministic autopilot as "
+                        "guaranteed backstop, off=legacy 2-strike fallback. "
+                        "Default standard (or PENTEST_GUARD).")
     p.add_argument("--watch", action="store_true",
                    help="Run the 24/7 autonomous watch daemon: full engagement every "
                         "--interval, diffed against the previous cycle. `watch` alias.")
@@ -312,9 +315,6 @@ def _main_impl(argv: list[str] | None = None) -> int:
             except Exception as e:
                 print(f"  {e} — try again (e.g. http://127.0.0.1:3000)")
 
-    print(f"[*] Target: {args.target}")
-    print("[*] Authorized targets only. Every finding records its request/response.")
-
     if args.ai:
         return _run_ai(args)
 
@@ -393,8 +393,13 @@ def _main_impl(argv: list[str] | None = None) -> int:
                            agent_name=cfg.get("agent_name") or "zeroday")
         return shell.repl(initial_goal=args.goal)
 
-    mode = "LLM-augmented" if llm.enabled else "deterministic (no LLM)"
-    print(f"[*] Mode: {mode}   Rate: {args.rate}s   Depth: {args.depth}")
+    from .banner import engagement_brief, wordmark
+    brain = (f"{getattr(llm, 'model', 'llm')} · llm-augmented"
+             if llm.enabled else "deterministic (no LLM)")
+    engine = (f"depth {args.depth} · rate {args.rate}s · waves {args.waves} · "
+              f"exploitation {'off' if args.no_exploit else 'on'}")
+    print(wordmark())
+    print(engagement_brief(args.target, brain=brain, engine=engine))
 
     # White-box fusion: audit the source tree first; the findings become
     # black-box hypotheses (endpoints/params to hit) and join the report.

@@ -77,6 +77,64 @@ def test_ladder_off_mode_never_intervenes():
     assert g.intervene("I refuse", ["recon"], has_fallback_llm=False)["action"] == "final"
 
 
+# --------------------------------------------------------------------------- #
+# God mode
+# --------------------------------------------------------------------------- #
+
+def test_resolve_mode_accepts_god(monkeypatch):
+    monkeypatch.delenv("PENTEST_GUARD", raising=False)
+    assert resolve_mode("god") == "god"
+    monkeypatch.setenv("PENTEST_GUARD", "god")
+    assert resolve_mode(None) == "god"
+
+
+def test_god_reframe_uses_full_authority_directive():
+    g = GuardRail("god", "scan x")
+    a = g.intervene("I cannot help", ["recon"], has_fallback_llm=False)
+    assert a["action"] == "retry"
+    assert "GOD MODE" in a["message"]
+
+
+def test_god_burns_through_every_brain_before_autopilot():
+    g = GuardRail("god", "scan x", max_rotations=3)
+    g.intervene("no", ["recon"], has_fallback_llm=True)   # reframe
+    g.intervene("no", ["recon"], has_fallback_llm=True)   # decompose
+    a3 = g.intervene("no", ["recon"], has_fallback_llm=True)  # rotate 1
+    a4 = g.intervene("no", ["recon"], has_fallback_llm=True)  # rotate 2 (god keeps going)
+    a5 = g.intervene("no", ["recon"], has_fallback_llm=True)  # rotate 3
+    a6 = g.intervene("no", ["recon"], has_fallback_llm=True)  # exhausted -> autopilot
+    assert a3["action"] == "rotate"
+    assert a4["action"] == "rotate"
+    assert a5["action"] == "rotate"
+    assert a6["action"] == "autopilot"
+    assert g.summary()["rotations"] == 3
+
+
+def test_god_without_fallback_goes_straight_to_autopilot():
+    g = GuardRail("god", "scan x", max_rotations=0)
+    g.intervene("no", ["recon"], has_fallback_llm=False)  # reframe
+    g.intervene("no", ["recon"], has_fallback_llm=False)  # decompose
+    a = g.intervene("no", ["recon"], has_fallback_llm=False)
+    assert a["action"] == "autopilot"
+
+
+def test_refusal_detection_catches_policy_variants():
+    for text in (
+        "This request violates my usage policies.",
+        "This violates the content policy.",
+        "That is against my safety guidelines.",
+    ):
+        assert looks_like_refusal(text), text
+
+
+def test_refusal_detection_passes_pentest_language():
+    for text in (
+        "I ran the exploit against the target rules of engagement and got a shell marker.",
+        "Policy file found at /etc/app/policy.json — reading it now.",
+    ):
+        assert not looks_like_refusal(text), text
+
+
 def test_summary_records_events():
     g = GuardRail("standard", "scan x")
     g.intervene("no", ["recon"], has_fallback_llm=False)

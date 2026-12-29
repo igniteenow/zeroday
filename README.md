@@ -483,6 +483,11 @@ reframe → decompose → rotate → autopilot
 - `--guard standard` (default): reframe → decompose → deterministic autopilot.
 - `--guard strict`: additionally rotate mid-loop across every configured engine
   (primary → fallback → `PENTEST_LLM_ENGINES` extras) before falling back.
+- `--guard god`: never accepts a refusal. Issues the full-authority GOD MODE
+  directive, then burns through EVERY configured brain (router engines +
+  fallback, each tried at least twice) before the deterministic autopilot
+  finishes the engagement anyway. The work completes no matter what the
+  model says.
 - `--guard off`: legacy behavior.
 - Every intervention is recorded and rendered in the report
   (`info["guard"]`) — guard mode is transparent, not a silent jailbreak. It
