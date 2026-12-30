@@ -360,6 +360,7 @@ def _main_impl(argv: list[str] | None = None) -> int:
         enable_race=not args.no_race,
         enable_browser=not args.no_browser,
         use_fleet=args.fleet,
+        source_dir=args.source,
         max_waves=args.waves,
         skills_dir=args.skills_dir,
         auto_skill=not args.no_auto_skill,

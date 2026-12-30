@@ -110,12 +110,14 @@ class PentestAgent:
         focus: str | None = None,
         auth_creds: str | None = None,
         use_fleet: bool = False,
+        source_dir: str | None = None,
     ) -> None:
         self.target = target
         self.rate_limit = rate_limit
         self.timeout = timeout
         self.verify_tls = verify_tls
         self.use_fleet = use_fleet
+        self.source_dir = source_dir
         self.client = HttpClient(target, rate_limit=rate_limit, timeout=timeout, verify_tls=verify_tls)
         self.raw = RawHTTP(target, timeout=timeout, verify_tls=verify_tls)
         self.max_depth = max_depth
@@ -336,6 +338,18 @@ class PentestAgent:
         if getattr(self, "_sast_hypotheses", None):
             self.info["endpoints"] = endpoints
             self.info["surface"] = surface
+
+        # White-box campaign: read the target's own source (when supplied via
+        # --source), feed mined routes into the surface, and verify hidden
+        # paths live. Source-only observations stay 'suspected' — zero noise.
+        if self.source_dir:
+            self._phase("whitebox", f"Source campaign: {self.source_dir}")
+            from .whitebox import source_campaign
+            wb = source_campaign(self)
+            self.findings.extend(wb)
+            endpoints = self.info["endpoints"]  # source_campaign feeds it
+            confirmed = [f for f in wb if f.confidence == "confirmed"]
+            print(f"    [whitebox] {len(wb)} lead(s), {len(confirmed)} live-verified")
 
         # Authenticate best-effort (self-register + login) so auth-gated modules
         # (JWT forging, authenticated IDOR, admin access) have a session to use.
@@ -589,8 +603,15 @@ class PentestAgent:
         if self.enable_race is False:
             names = [n for n in names if n != "race_condition"]
 
+        class TargetDown(Exception):
+            pass
+
+        state = {"calls": 0, "misses": 0}
+        collected: list[Finding] = []  # survives a TargetDown abort
+
         def on_module(name: str, findings: list[Finding]) -> None:
             n = len(findings)
+            collected.extend(findings)
             rec = self._module_ledger.setdefault(name, {"runs": 0, "findings": 0})
             rec["runs"] += 1
             rec["findings"] += n
@@ -604,8 +625,23 @@ class PentestAgent:
                 print(f"    [{label}] {name}: {n} finding(s) ({sev} high/critical)")
             else:
                 print(f"    [{label}] {name}: no findings")
+            # Liveness guard: if the target died (we may have killed it — some
+            # probes crash fragile apps), stop instead of timing out for ages.
+            state["calls"] += 1
+            if state["calls"] % 5 == 0:
+                alive = self.client.get(self.target) is not None
+                state["misses"] = 0 if alive else state["misses"] + 1
+                if state["misses"] >= 2:
+                    print(f"    [{label}] TARGET DOWN — aborting wave after "
+                          f"{name}; findings so far stand")
+                    raise TargetDown()
 
-        result = engine.run(ctx, names=names, on_module=on_module)
+        try:
+            result = engine.run(ctx, names=names, on_module=on_module)
+        except TargetDown:
+            # engine.run's internal list is lost on raise — return the findings
+            # streamed through on_module instead.
+            result = list(collected)
 
         # Coverage frontier / retry-once: a module that errored gets exactly one
         # immediate retry. A recovery keeps its real findings; a permanent failure
