@@ -51,7 +51,8 @@ def test_deck_boots_and_help():
             await pilot.pause()
             log = app.query_one("#chatlog", RichLog)
             rendered = "\n".join(getattr(line, "text", str(line)) for line in log.lines)
-            assert "hunt" in rendered.lower()
+            # '/jobs' appears ONLY in the /help reply, not the welcome text.
+            assert "/jobs" in rendered
     _run(go())
 
 
@@ -62,6 +63,15 @@ def test_deck_schedule_command(tmp_path, monkeypatch):
     monkeypatch.setattr(tui_mod, "load_jobs", lambda: load_jobs(tmp_path / "jobs.json"))
     monkeypatch.setattr(tui_mod, "add_job",
                         lambda t, e: add_job(t, e, path=tmp_path / "jobs.json"))
+
+    class _NoSched:  # the deck's scheduler thread must not race the tmp file
+        def __init__(self, *a, **k):
+            pass
+
+        def serve_forever(self):
+            return
+
+    monkeypatch.setattr(tui_mod, "Scheduler", _NoSched)
     from zeroday.tui import Deck
 
     async def go():
