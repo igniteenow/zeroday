@@ -55,6 +55,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--no-race", action="store_true", help="Skip race-condition probes.")
     p.add_argument("--no-browser", action="store_true", help="Skip headless-browser probes (DOM XSS / client-side).")
     p.add_argument("--fleet", action="store_true", help="XBOW-shaped attack wave: short-lived parallel workers + coordinator + ledger (wave 1).")
+    p.add_argument("--classic", action="store_true", help="Classic shell instead of the operations deck (bare invocation).")
+    p.add_argument("--daemon", action="store_true", help="Headless 24/7: run scheduled hunts from ~/.zeroday/jobs.json forever.")
     p.add_argument("--waves", type=int, default=2, help="Iterative attack waves (plan->attack->pivot). Default 2.")
     p.add_argument("--focus", metavar="CLASS",
                    help="Deep-target one bug class (injection, xss, access_control, "
@@ -302,11 +304,31 @@ def _main_impl(argv: list[str] | None = None) -> int:
         return _run_audit(args)
 
     if not args.target:
+        if args.daemon:
+            # Headless 24/7: the scheduler owns the clock, hunts run as
+            # subprocesses — a crashed hunt never kills the daemon.
+            from .scheduler import Scheduler
+            from .scheduler import load_jobs
+            print("[*] zeroday daemon — 24/7 scheduled hunts "
+                  f"({len(load_jobs())} job(s) in ~/.zeroday/jobs.json)")
+            print("    add jobs from the deck (/schedule <url> every 2h) "
+                  "or edit the file. Ctrl+C to stop.")
+            try:
+                Scheduler(on_event=lambda ev: print(f"  ⏰ {ev}")).serve_forever()
+            except KeyboardInterrupt:
+                print("\n[*] daemon stopped")
+            return 0
         if not sys.stdin.isatty():
             build_parser().error("a target URL is required (or use --list-skills)")
-        # Chat-first: a bare `zeroday` IS the agent — not an error. Ask what
-        # to hunt, then drop into the interactive shell where the user talks
-        # in natural language ("start hunting", "stop") rather than flags.
+        # Bare `zeroday` IS the operations deck: chat-driven, hunt from
+        # conversation, 24/7 scheduler built in. --classic keeps the shell.
+        if not getattr(args, "classic", False):
+            try:
+                from .tui import Deck
+                Deck().run()
+                return 0
+            except ImportError:
+                print("[!] textual not installed — falling back to classic shell")
         args.interactive = True
         name = cfg.get("agent_name") or "zeroday"
         print(f"[*] {name} — autonomous pentest agent "

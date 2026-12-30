@@ -8,6 +8,7 @@ dependencies = [
     "requests>=2.31,<3",
     "beautifulsoup4>=4.12,<5",
     "PyYAML>=6.0,<7",
+    "textual>=1.0,<9",
 ]
 
 [project.optional-dependencies]

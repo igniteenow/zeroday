@@ -30,9 +30,30 @@ cd zeroday
 .venv/bin/zeroday   # Windows: .venv\Scripts\zeroday.exe
 ```
 
-A bare `zeroday` is a chat, not an error. The **first run** asks three
-questions (agent name, persona, optional LLM brain), saves them to
-`~/.zeroday/config.json`, and from then on you talk in plain words:
+A bare `zeroday` opens the **operations deck** — a chat-driven terminal UI
+(phosphor-on-black, severity-colored live findings panel, 24/7 scheduler).
+Talk to it; it hunts:
+
+```
+❯ hunt http://127.0.0.1:3000          # full autonomous engagement
+❯ /schedule http://target every 2h    # 24/7 recurring watch
+❯ /jobs · /status · /help             # the rest
+```
+
+![zeroday operations deck](docs/deck.png)
+
+**24/7 headless:** `.venv/bin/zeroday --daemon` runs every job in
+`~/.zeroday/jobs.json` forever — hunts are subprocesses, so a crashed hunt
+never kills the daemon.
+
+**One-shot modes:** `--fleet` (short-lived parallel workers, ~19× fewer
+requests), `--source ./repo` (white-box campaign), `--classic` (original
+chat shell).
+
+<details><summary>Classic shell quickstart</summary>
+
+The first classic run asks three questions (agent name, persona, optional LLM
+brain), saves them to `~/.zeroday/config.json`:
 
 ```
 what are we hunting? (target URL) http://127.0.0.1:3000
@@ -40,6 +61,7 @@ nightwatch> start hunting, focus on injection
 nightwatch> show me what you found
 nightwatch> stop
 ```
+</details>
 
 Prefer flags? Everything is still there: `zeroday <target>` (one-shot
 pipeline), `zeroday <target> --focus injection` (deep-target one class),
