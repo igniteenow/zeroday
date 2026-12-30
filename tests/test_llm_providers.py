@@ -94,3 +94,45 @@ def test_anthropic_chat_converts_text_and_tool_use(monkeypatch):
     assert msg["content"] == "I will call recon."
     assert msg["tool_calls"][0]["function"]["name"] == "recon"
     assert json.loads(msg["tool_calls"][0]["function"]["arguments"]) == {}
+
+
+# ---------------------------------------------------------------------------
+# Failure visibility: a dead brain must say WHY (never silently None)
+# ---------------------------------------------------------------------------
+
+def test_llm_records_last_error_on_failure(monkeypatch):
+    import zeroday.llm as llm_mod
+
+    def boom(*a, **k):
+        raise ConnectionError("connection refused")
+
+    monkeypatch.setattr(llm_mod.requests, "post", boom)
+    llm = LLM(api_key="test-key", base_url="http://127.0.0.1:9", model="m")
+    assert llm.chat([{"role": "user", "content": "hi"}]) is None
+    assert "ConnectionError" in (llm.last_error or "")
+
+
+def test_llm_clears_last_error_on_success(monkeypatch):
+    import zeroday.llm as llm_mod
+
+    class _Resp:
+        def raise_for_status(self):
+            pass
+
+        def json(self):
+            return {"choices": [{"message": {"content": "pong"}}]}
+
+    monkeypatch.setattr(llm_mod.requests, "post", lambda *a, **k: _Resp())
+    llm = LLM(api_key="test-key", base_url="http://127.0.0.1:9", model="m")
+    llm.last_error = "stale"
+    assert llm.chat([{"role": "user", "content": "hi"}]) is not None
+    assert llm.last_error is None
+
+
+def test_router_last_error_passthrough():
+    from zeroday.llm import LLMRouter
+
+    llm = LLM(api_key="", model="m")  # disabled engine still carries its error
+    llm.last_error = "HTTPError: 404"
+    router = LLMRouter([llm], names=["primary"])
+    assert router.last_error == "HTTPError: 404"

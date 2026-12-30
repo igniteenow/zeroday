@@ -41,6 +41,15 @@ def test_extract_target_bare_url():
 
 def test_extract_target_bare_host_gets_scheme():
     assert tui._extract_target("127.0.0.1:3000") == "http://127.0.0.1:3000"
+    assert tui._extract_target("localhost:3000") == "http://localhost:3000"
+    assert tui._extract_target("example.com") == "http://example.com"
+
+
+def test_extract_target_single_word_is_chatter_not_a_host():
+    # The "hey" bug: a lone word must never become http://hey + a hunt.
+    assert tui._extract_target("hey") is None
+    assert tui._extract_target("hello") is None
+    assert tui._extract_target("sup") is None
 
 
 def test_extract_target_hunt_command():

@@ -81,14 +81,24 @@ _STRIP = "`\"' \t"
 _TRAIL = ".,;:!?)]}"
 
 
+def _plausible_host(bare: str) -> bool:
+    """A bare token is a host only with a dot, a port, or the name localhost.
+
+    Without this, any lowercase word ("hey", "hello") matches _HOST_RE and
+    the deck launches a hunt on http://hey instead of answering the chat.
+    """
+    host = bare.split("/", 1)[0].lower()
+    return host == "localhost" or ":" in host or "." in host
+
+
 def _extract_target(text: str) -> str | None:
     """Pull a hunt target out of a deck message, or ``None``.
 
     A target is only taken from (a) a hunt/scan/start/attack command or
-    (b) a message that is *nothing but* a bare URL or host — pasted wrappers
-    like ``@url:`https://target``` never start a hunt. Backticks, quotes and
-    trailing punctuation are stripped, and the result must survive urlsplit
-    with a scheme and netloc.
+    (b) a message that is *nothing but* a bare URL or plausible host —
+    pasted wrappers like ``@url:`https://target``` and plain chatter like
+    "hey" never start a hunt. Backticks, quotes and trailing punctuation are
+    stripped, and the result must survive urlsplit with a scheme and netloc.
     """
     text = text.strip()
     if not text:
@@ -101,7 +111,9 @@ def _extract_target(text: str) -> str | None:
             candidate = m.group(0)
     else:
         bare = text.strip(_STRIP)
-        if _TARGET_RE.fullmatch(bare) or _HOST_RE.fullmatch(bare):
+        if _TARGET_RE.fullmatch(bare):
+            candidate = bare
+        elif _HOST_RE.fullmatch(bare) and _plausible_host(bare):
             candidate = bare
     if not candidate:
         return None
@@ -352,13 +364,14 @@ class Deck(App):
     # ------------------------------------------------------------ chat
 
     def _llm(self):
-        """The deck's chat brain, built lazily from the env the CLI bridged
-        (apply_llm_config runs before the deck starts). Disabled LLM → the
-        deterministic path answers instead; never raises."""
+        """The deck's CHAT brain, built lazily from the env the CLI bridged
+        (apply_llm_config runs before the deck starts). 20s timeout: chat must
+        fail fast — hunts build their own 60s brain in _run_hunt. Disabled
+        LLM → the deterministic path answers instead; never raises."""
         if self._chat_llm is None:
             from .llm import LLM, configured_router
-            llm = LLM()
-            router = configured_router(llm)
+            llm = LLM(timeout=20.0)
+            router = configured_router(llm, timeout=20.0)
             self._chat_llm = router if len(router.engines) > 1 else llm
         return self._chat_llm
 
@@ -379,14 +392,27 @@ class Deck(App):
 
     @work(thread=True)
     def _chat_reply(self, text: str, llm) -> None:
-        reply = llm.complete(
-            "You are zeroday, an autonomous pentest agent's operations deck. "
-            "Reply briefly and plainly. If the user names a target or asks to "
-            "hunt, scan, or attack, tell them to say: hunt <url>.",
-            text, temperature=0.3, max_tokens=300)
+        try:
+            reply = llm.complete(
+                "You are zeroday, an autonomous pentest agent's operations deck. "
+                "Reply briefly and plainly. If the user names a target or asks to "
+                "hunt, scan, or attack, tell them to say: hunt <url>.",
+                text, temperature=0.3, max_tokens=300)
+            reason = getattr(llm, "last_error", None) or "no response"
+        except Exception as e:  # defensive: chat must never kill the deck
+            reply = None
+            reason = f"{type(e).__name__}: {e}"
+        if reply:
+            self.call_from_thread(self._say, f"[{TEXT}]{reply}[/]")
+            return
+        # Failure text comes from transport errors (URL + status, no auth
+        # headers) — redact key-shaped substrings anyway before printing.
+        reason = re.sub(r"(?:sk|pk|ghp|xox[baprs])[-_][A-Za-z0-9_\-]{4,}",
+                        "sk-…", str(reason))[:140]
         self.call_from_thread(
             self._say,
-            f"[{TEXT}]{reply or '(brain unreachable — check provider/model/key with `zeroday setup`; deterministic mode still hunts fine)'}[/]")
+            f"[{MUTED}](brain unreachable: {reason} — check provider/model/key "
+            f"with [bold]zeroday setup[/]; deterministic mode still hunts fine)[/]")
 
     # ------------------------------------------------------------ hunting
 
@@ -402,20 +428,36 @@ class Deck(App):
 
     @work(thread=True)
     def _run_hunt(self, target: str) -> None:
+        import contextlib
+        import io
+
         from .agent import PentestAgent
         started = time.time()
+        # The engine prints phase progress to stdout; inside the deck that
+        # corrupts the Textual screen. Capture it and post it as transcript
+        # rows instead — same information, no display bleed.
+        buf = io.StringIO()
         try:
-            # The CLI bridges the wizard's brain into the env before the deck
-            # starts (apply_llm_config); LLM() reads that env and stays
-            # disabled when no key exists, so deterministic mode is untouched.
-            llm = self._llm()
-            agent = PentestAgent(target, out_dir="./reports/deck", llm=llm)
-            result = agent.run()
+            # Hunts get their own full-timeout brain (60s) — the chat brain is
+            # deliberately fast-failing (20s) and never shared with a hunt.
+            from .llm import LLM, configured_router
+            llm = LLM()
+            router = configured_router(llm)
+            if len(router.engines) > 1:
+                llm = router
+            with contextlib.redirect_stdout(buf):
+                agent = PentestAgent(target, out_dir="./reports/deck", llm=llm)
+                result = agent.run()
             findings = result.get("findings", [])
             n = len(findings)
             conf = sum(1 for f in findings
                        if getattr(f, "confidence", "") == "confirmed")
             dur = time.time() - started
+            progress = [ln for ln in buf.getvalue().splitlines() if ln.strip()]
+            if progress:
+                self.call_from_thread(
+                    self._say,
+                    "\n".join(f"[{MUTED}]{ln}[/]" for ln in progress[-12:]))
             self.call_from_thread(self.add_finding_rows, findings)
             self.call_from_thread(
                 self._say,

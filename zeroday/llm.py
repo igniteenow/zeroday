@@ -116,6 +116,11 @@ class LLM:
             else _env("PENTEST_LLM_MODEL", default=preset.get("model", DEFAULT_MODEL))
         )
         self.timeout = timeout
+        # The last transport/API failure, so callers (deck chat, doctor) can
+        # say WHY the brain is unreachable instead of shrugging. Never holds
+        # credential material — requests errors carry URL + status, not auth
+        # headers; the deck additionally redacts key-shaped substrings.
+        self.last_error: str | None = None
         # Local Ollama commonly has no API key; use a harmless placeholder so
         # the OpenAI-compatible local endpoint can be reached without secrets.
         if preset.get("keyless") and not self.api_key:
@@ -193,8 +198,10 @@ class LLM:
                 timeout=self.timeout,
             )
             r.raise_for_status()
+            self.last_error = None
             return r.json()
-        except Exception:
+        except Exception as e:
+            self.last_error = f"{type(e).__name__}: {e}"
             return None
 
     def _anthropic_messages(self, messages: list[dict]) -> tuple[str, list[dict]]:
@@ -288,7 +295,9 @@ class LLM:
             )
             r.raise_for_status()
             data = r.json()
-        except Exception:
+            self.last_error = None
+        except Exception as e:
+            self.last_error = f"{type(e).__name__}: {e}"
             return None
         text_parts: list[str] = []
         tool_calls: list[dict] = []
@@ -564,6 +573,15 @@ class LLMRouter:
             return out["choices"][0]["message"]["content"]
         except (KeyError, IndexError, TypeError):
             return None
+
+    @property
+    def last_error(self) -> str | None:
+        """Most recent engine failure reason (engines sanitize; never keys)."""
+        for e in self._entries:
+            err = getattr(e["engine"], "last_error", None)
+            if err:
+                return err
+        return None
 
     @staticmethod
     def parse_json(text: str | None) -> dict | None:

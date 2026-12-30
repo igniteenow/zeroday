@@ -112,3 +112,35 @@ def test_status_line_never_prints_key_shaped_model(monkeypatch):
             assert key not in status
             assert "misconfigured" in status
     _run(go())
+
+
+def test_deck_chat_reports_the_failure_reason_and_redacts_keys(monkeypatch):
+    """A failed brain must say WHY (fast) — and never leak key material."""
+    from types import SimpleNamespace
+
+    from zeroday.tui import Deck
+
+    key = "sk-" + "a1" * 18
+    brain = SimpleNamespace(
+        enabled=True, model="kimi-k3",
+        last_error=f"HTTPError: 404 for https://api.x/v1/chat/completions key={key}",
+        complete=lambda *a, **k: None)
+    monkeypatch.setattr(Deck, "_llm", lambda self: brain)
+
+    async def go():
+        import asyncio
+        app = Deck()
+        async with app.run_test() as pilot:
+            await pilot.pause()
+            inp = app.query_one("#composer")
+            inp.value = "hey"
+            await pilot.press("enter")
+            for _ in range(20):
+                await pilot.pause()
+                await asyncio.sleep(0.05)
+            text = _transcript_text(app)
+            assert "brain unreachable: HTTPError: 404" in text
+            assert "zeroday setup" in text
+            assert key not in text        # key material redacted
+            assert "sk-…" in text
+    _run(go())
