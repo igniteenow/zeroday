@@ -56,7 +56,7 @@ TAXONOMY: dict[str, tuple[str, list[str]]] = {
     ]),
     "crypto": ("Cryptography (TLS/secrets exposure)", [
         "tls_config", "client_secrets", "js_secret_scan", "log_credential_harvest",
-        "weak_crypto_informer", "iac_key_extraction",
+        "weak_crypto_informer", "iac_key_extraction", "padding_oracle",
     ]),
     "misconfiguration": ("Security Misconfiguration (headers/methods/errors/host/WAF)", [
         "security_headers", "cookie_flags", "http_methods",
