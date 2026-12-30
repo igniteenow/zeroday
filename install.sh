@@ -60,7 +60,22 @@ echo "[*] Verifying install ..."
 "$ZD" --version >/dev/null 2>&1 || true
 "$ZD" doctor || true
 
+# 5. PATH link --------------------------------------------------------------
+# `zeroday` must work from ANY directory, like every other agent CLI —
+# otherwise the shell (zsh autocd) just cds you into the project folder.
+if [ -x "$ZD" ] && [ "${ZD%.exe}" = "$ZD" ]; then
+  mkdir -p "$HOME/.local/bin"
+  ln -sf "$(pwd)/${ZD#./}" "$HOME/.local/bin/zeroday"
+  echo "[*] Linked: $HOME/.local/bin/zeroday"
+  case ":$PATH:" in
+    *":$HOME/.local/bin:"*) ;;
+    *) echo "[!] ~/.local/bin is not on your PATH — add this line to ~/.zshrc:"
+       echo "      export PATH=\"\$HOME/.local/bin:\$PATH\"" ;;
+  esac
+fi
+
 echo
-echo "[+] Installed. Start the agent:"
-echo "    $ZD"
-echo "  (first run asks three setup questions, then you're hunting)"
+echo "[+] Installed. Start the agent from anywhere:"
+echo "    zeroday"
+echo "  (first run asks the setup questions — name, provider, model, API key —"
+echo "   then you're hunting)"
