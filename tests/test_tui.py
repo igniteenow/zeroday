@@ -92,3 +92,23 @@ def test_deck_chats_without_brain(monkeypatch):
             assert "I'm here" in text
             assert "give me a target" not in text
     _run(go())
+
+
+def test_status_line_never_prints_key_shaped_model(monkeypatch):
+    """A key stuck in the model field must be redacted, never displayed."""
+    from types import SimpleNamespace
+
+    from zeroday.tui import Deck
+
+    key = "sk-" + "a1" * 18
+    monkeypatch.setattr(Deck, "_llm",
+                        lambda self: SimpleNamespace(enabled=True, model=key))
+
+    async def go():
+        app = Deck()
+        async with app.run_test() as pilot:
+            await pilot.pause()
+            status = str(app.query_one("#statusline").render())
+            assert key not in status
+            assert "misconfigured" in status
+    _run(go())

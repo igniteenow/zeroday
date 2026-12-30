@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import getpass
 import json
+import re
 import sys
 import time
 from pathlib import Path
@@ -147,7 +148,11 @@ def needs_setup() -> bool:
         return True
     try:
         data = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
-        return not isinstance(data, dict) or int(data.get("version") or 0) < CONFIG_VERSION
+        if not isinstance(data, dict) or int(data.get("version") or 0) < CONFIG_VERSION:
+            return True
+        # A key-shaped model field is a broken config from the pre-key-prompt
+        # era — rerun setup so the wizard can salvage the key into its slot.
+        return looks_like_secret(data.get("model") or "")
     except Exception:
         return True  # unreadable/corrupt config: rerun setup, never strand the user
 
@@ -156,6 +161,25 @@ def provider_key_env(provider: str) -> tuple[str, ...]:
     """Env var names a provider's key can come from (canonical + generic)."""
     primary = _PROVIDER_KEY_ENV.get(provider or "")
     return tuple(n for n in (primary, "PENTEST_LLM_API_KEY") if n)
+
+
+_SECRETISH_RE = re.compile(
+    r"^(?:sk|pk|ghp|gho|ghu|ghs|ghr|xox[baprs]|sk-ant|sk-proj)[-_][A-Za-z0-9_\-]{8,}$"
+    r"|^[A-Za-z0-9_\-]{32,}$"
+)
+
+
+def looks_like_secret(value: str) -> bool:
+    """True when a string smells like an API key/token, not a model name.
+
+    Used to catch the classic misconfiguration — an API key pasted into the
+    model field (the pre-v2 wizard had no key prompt, so keys landed there) —
+    before it is bridged into env vars or printed on a status line.
+    """
+    v = (value or "").strip()
+    if not v or " " in v:
+        return False
+    return bool(_SECRETISH_RE.match(v))
 
 
 def _ask(prompt: str, default: str = "") -> str:
@@ -238,8 +262,25 @@ def run_first_run_wizard() -> dict:
 
     model = base_url = api_key = ""
     if provider:
-        model = _ask("Model", prev.get("model") or
-                     _PROVIDER_DEFAULT_MODEL.get(provider, ""))
+        prev_model = (prev.get("model") or "").strip()
+        prev_key = prev.get("api_key") or ""
+        # Salvage: configs from before the wizard had a key prompt often hold
+        # the API key in the MODEL field. Move it to the key slot — never
+        # display it, never prefill a model with it.
+        if looks_like_secret(prev_model):
+            if not prev_key:
+                prev_key = prev_model
+            prev_model = ""
+            print("  ! found a key stored in the model field — moving it to the "
+                  "masked API-key slot (it is never shown).")
+        while True:
+            model = _ask("Model", prev_model or
+                         _PROVIDER_DEFAULT_MODEL.get(provider, ""))
+            if not looks_like_secret(model):
+                break
+            print("  ! that looks like an API key, not a model name — the "
+                  "masked key prompt is next; give me a model like "
+                  f"'{_PROVIDER_DEFAULT_MODEL.get(provider) or 'gpt-4o-mini'}'.")
         base_url = _ask("Base URL (blank for provider default)",
                         prev.get("base_url") or "")
         hint = _PROVIDER_KEY_HINTS.get(provider, "")
@@ -248,9 +289,9 @@ def run_first_run_wizard() -> dict:
         else:
             api_key = _ask_secret(
                 f"API key ({hint}; stored in {CONFIG_PATH}, env vars override)",
-                keep_existing=bool(prev.get("api_key")))
+                keep_existing=bool(prev_key))
             if not api_key:
-                api_key = prev.get("api_key", "")
+                api_key = prev_key
             if not api_key:
                 print("  ! no key — the brain stays OFF (deterministic mode) "
                       "until you add one: `zeroday setup` or set "
@@ -291,7 +332,7 @@ def apply_llm_config(cfg: dict) -> None:
     provider = cfg.get("provider") or ""
     if provider:
         os.environ.setdefault("PENTEST_LLM_PROVIDER", provider)
-    if cfg.get("model"):
+    if cfg.get("model") and not looks_like_secret(cfg["model"]):
         os.environ.setdefault("PENTEST_LLM_MODEL", cfg["model"])
     if cfg.get("base_url"):
         os.environ.setdefault("PENTEST_LLM_BASE_URL", cfg["base_url"])

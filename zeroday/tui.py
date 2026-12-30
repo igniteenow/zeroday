@@ -249,7 +249,13 @@ class Deck(App):
         try:
             llm = self._llm()
             if getattr(llm, "enabled", False):
-                brain = getattr(llm, "model", None) or "llm"
+                model = getattr(llm, "model", None) or "llm"
+                from .config import looks_like_secret
+                if looks_like_secret(model):
+                    # A key in the model field is a misconfiguration, and the
+                    # status line must NEVER display credential material.
+                    model = "misconfigured — run zeroday setup"
+                brain = model
         except Exception:
             pass
         if self.state == "hunting":
@@ -380,7 +386,7 @@ class Deck(App):
             text, temperature=0.3, max_tokens=300)
         self.call_from_thread(
             self._say,
-            f"[{TEXT}]{reply or '(no reply — brain unreachable; deterministic mode still hunts fine)'}[/]")
+            f"[{TEXT}]{reply or '(brain unreachable — check provider/model/key with `zeroday setup`; deterministic mode still hunts fine)'}[/]")
 
     # ------------------------------------------------------------ hunting
 

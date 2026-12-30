@@ -41,6 +41,57 @@ def test_stale_config_version_triggers_setup(cfg_env):
     assert config.needs_setup() is True
 
 
+def test_looks_like_secret():
+    key = "sk-" + "a1" * 18
+    assert config.looks_like_secret(key)
+    assert config.looks_like_secret("sk-ant-" + "x" * 20)
+    assert config.looks_like_secret("ghp_" + "b" * 30)
+    assert not config.looks_like_secret("kimi-k3")
+    assert not config.looks_like_secret("claude-sonnet-4-5")
+    assert not config.looks_like_secret("gpt-4o-mini")
+    assert not config.looks_like_secret("")
+
+
+def test_key_shaped_model_field_triggers_setup(cfg_env):
+    """A v2 config with the key stuck in the model field is still broken."""
+    config.save_config(config.load_config())
+    data = json.loads(config.CONFIG_PATH.read_text(encoding="utf-8"))
+    data["provider"] = "kimi"
+    data["model"] = "sk-" + "a1" * 18
+    config.CONFIG_PATH.write_text(json.dumps(data), encoding="utf-8")
+    assert config.needs_setup() is True
+
+
+def test_wizard_salvages_key_from_model_field(cfg_env, monkeypatch):
+    """The exact user scenario: key pasted into the model field by the old
+    wizard. Setup must move it to the api_key slot and restore a real model."""
+    key = "sk-" + "a1" * 18
+    config.CONFIG_PATH.write_text(json.dumps({
+        "version": 1, "agent_name": "ahmi", "provider": "kimi",
+        "model": key, "api_key": ""}), encoding="utf-8")
+    monkeypatch.setattr("sys.stdin.isatty", lambda: True)
+    # Enter through every visible prompt (keep defaults); keep the stored key.
+    monkeypatch.setattr(config, "_ask", lambda prompt, default="": default)
+    monkeypatch.setattr(config, "_ask_secret",
+                        lambda prompt, keep_existing=False: "")
+    cfg = config.run_first_run_wizard()
+    assert cfg["model"] == "kimi-k3"   # provider default, NOT the key
+    assert cfg["api_key"] == key       # salvaged into the key slot
+    assert config.needs_setup() is False
+
+
+def test_apply_llm_config_never_bridges_key_shaped_model():
+    saved = os.environ.get("PENTEST_LLM_MODEL")
+    os.environ.pop("PENTEST_LLM_MODEL", None)
+    try:
+        config.apply_llm_config({"provider": "", "model": "sk-" + "a1" * 18,
+                                 "base_url": "", "api_key": ""})
+        assert "PENTEST_LLM_MODEL" not in os.environ
+    finally:
+        if saved is not None:
+            os.environ["PENTEST_LLM_MODEL"] = saved
+
+
 def test_load_config_defaults_on_missing_and_corrupt(cfg_env):
     cfg = config.load_config()
     assert cfg["agent_name"] == "zeroday"
