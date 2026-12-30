@@ -70,6 +70,7 @@ def decrypt_cbc(oracle, iv: bytes, ct: bytes, block: int = BLOCK) -> bytes:
     return bytes(plaintext)
 
 
+@register
 class PaddingOracle(AttackModule):
     name = "padding_oracle"
     description = ("Detect and exploit CBC padding oracles: differential "
