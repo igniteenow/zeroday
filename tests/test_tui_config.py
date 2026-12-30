@@ -81,6 +81,7 @@ def _deck(monkeypatch):
     monkeypatch.setattr(deck, "_say", lambda text: said.append(text))
     monkeypatch.setattr(deck, "_start_hunt",
                         lambda target: hunts.append(target))
+    monkeypatch.setattr(tui.Deck, "_llm", lambda self: None)  # no brain in tests
     return deck, said, hunts
 
 

@@ -1,40 +1,20 @@
-"""Deck + scheduler proofs: headless (Textual Pilot), no network, no real hunts."""
+"""Deck UI proofs: Hermes-pattern banner, collapsible sections, status line,
+chat behavior — headless (Textual Pilot), no network, no real hunts."""
 
 import pytest
 
 from zeroday import tui
-from zeroday.scheduler import (add_job, due_jobs, load_jobs, parse_interval,
-                               save_jobs)
 
 pytest.importorskip("textual", reason="TUI needs textual")
-
-
-def test_parse_interval():
-    assert parse_interval("every 2h") == 7200
-    assert parse_interval("30m") == 1800
-    assert parse_interval("1d") == 86400
-    assert parse_interval("every 45 minutes") is None  # multi-word unit: refuse
-    assert parse_interval("tomorrow") is None
-
-
-def test_jobs_roundtrip_and_due(tmp_path):
-    p = tmp_path / "jobs.json"
-    job = add_job("http://t", "every 30m", path=p)
-    assert job and job["every_seconds"] == 1800
-    assert load_jobs(p)[0]["target"] == "http://t"
-    # A never-run job (last_run=0) is immediately due.
-    assert due_jobs(load_jobs(p), now=job["added"] + 60)
-    # After a run, it is not due again until the interval passes.
-    jobs = load_jobs(p)
-    jobs[0]["last_run"] = job["added"]
-    save_jobs(jobs, p)
-    assert due_jobs(load_jobs(p), now=job["added"] + 1801)
-    assert not due_jobs(load_jobs(p), now=job["added"] + 60)
 
 
 def _run(coro):
     import asyncio
     return asyncio.run(coro)
+
+
+def _transcript_text(app) -> str:
+    return "\n".join(str(w.render()) for w in app.query("#transcript Static"))
 
 
 def test_deck_instantiates_with_idle_state():
@@ -50,11 +30,52 @@ def test_target_regex_stops_at_backticks_and_quotes():
     assert m.group(0) == "https://example.com"
 
 
-def test_deck_greets_and_chats_without_brain(monkeypatch):
-    """The deck greets conversationally and chats back; it never bounces
-    plain conversation to a 'give me a target' demand."""
-    from textual.widgets import RichLog
+def test_deck_boots_with_hermes_banner_sections_and_status():
+    from zeroday.tui import Deck
 
+    async def go():
+        app = Deck()
+        async with app.run_test() as pilot:
+            await pilot.pause()
+            text = _transcript_text(app)
+            # Block-letter banner with the gradient rows.
+            assert "███████╗███████╗" in text
+            # Hermes welcome line.
+            assert "Type your message or /help for commands." in text
+            # Sections: Tools open (▾), the rest collapsed (▸).
+            assert "▾ Tools" in text
+            assert "▸ Skills" in text
+            assert "▸ System Prompt" in text
+            assert "▸ Guard & Scope" in text
+            # Status line: — ready | brain | hunts · jobs | clock | keys
+            status_text = str(app.query_one("#statusline").render())
+            assert "— ready" in status_text
+            assert "hunts 0" in status_text and "^Q quit" in status_text
+            # Composer carries the Try-hint.
+            from textual.widgets import Input
+            assert app.query_one("#composer", Input).placeholder == \
+                'Try "hunt http://target"'
+    _run(go())
+
+
+def test_banner_section_toggles_on_click():
+    from zeroday.tui import Deck
+
+    async def go():
+        app = Deck()
+        async with app.run_test() as pilot:
+            await pilot.pause()
+            section = app.query_one("#section-skills")
+            assert "▸" in str(section.render())
+            await pilot.click("#section-skills")
+            await pilot.pause()
+            assert section._open is True
+            assert "▾" in str(section.render())
+    _run(go())
+
+
+def test_deck_chats_without_brain(monkeypatch):
+    """Plain conversation gets a real reply — never a 'give me a target' bounce."""
     from zeroday.tui import Deck
 
     monkeypatch.setattr(Deck, "_llm", lambda self: None)  # no brain configured
@@ -63,65 +84,11 @@ def test_deck_greets_and_chats_without_brain(monkeypatch):
         app = Deck()
         async with app.run_test() as pilot:
             await pilot.pause()
-            log = app.query_one("#chatlog", RichLog)
-            rendered = "\n".join(getattr(l, "text", str(l)) for l in log.lines)
-            assert "How can I help you" in rendered
             inp = app.query_one("#composer")
             inp.value = "how are you"
             await pilot.press("enter")
             await pilot.pause()
-            rendered = "\n".join(getattr(l, "text", str(l)) for l in log.lines)
-            assert "I'm listening" in rendered
-            assert "give me a target" not in rendered
-    _run(go())
-
-
-def test_deck_boots_and_help():
-    from textual.widgets import RichLog
-
-    from zeroday.tui import Deck
-
-    async def go():
-        app = Deck()
-        async with app.run_test() as pilot:
-            await pilot.pause()
-            inp = app.query_one("#composer")
-            inp.value = "/help"
-            await pilot.press("enter")
-            await pilot.pause()
-            log = app.query_one("#chatlog", RichLog)
-            rendered = "\n".join(getattr(line, "text", str(line)) for line in log.lines)
-            # '/jobs' appears ONLY in the /help reply, not the welcome text.
-            assert "/jobs" in rendered
-    _run(go())
-
-
-def test_deck_schedule_command(tmp_path, monkeypatch):
-    import zeroday.tui as tui_mod
-    from zeroday import scheduler as sched_mod
-    monkeypatch.setattr(sched_mod, "jobs_path", lambda: tmp_path / "jobs.json")
-    monkeypatch.setattr(tui_mod, "load_jobs", lambda: load_jobs(tmp_path / "jobs.json"))
-    monkeypatch.setattr(tui_mod, "add_job",
-                        lambda t, e: add_job(t, e, path=tmp_path / "jobs.json"))
-
-    class _NoSched:  # the deck's scheduler thread must not race the tmp file
-        def __init__(self, *a, **k):
-            pass
-
-        def serve_forever(self):
-            return
-
-    monkeypatch.setattr(tui_mod, "Scheduler", _NoSched)
-    from zeroday.tui import Deck
-
-    async def go():
-        app = Deck()
-        async with app.run_test() as pilot:
-            await pilot.pause()
-            inp = app.query_one("#composer")
-            inp.value = "/schedule http://127.0.0.1:3000 every 2h"
-            await pilot.press("enter")
-            await pilot.pause()
-            jobs = load_jobs(tmp_path / "jobs.json")
-            assert jobs and jobs[0]["every_seconds"] == 7200
+            text = _transcript_text(app)
+            assert "I'm here" in text
+            assert "give me a target" not in text
     _run(go())

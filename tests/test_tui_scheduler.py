@@ -37,8 +37,6 @@ def _run(coro):
 
 
 def test_deck_boots_and_help():
-    from textual.widgets import RichLog
-
     from zeroday.tui import Deck
 
     async def go():
@@ -49,10 +47,11 @@ def test_deck_boots_and_help():
             inp.value = "/help"
             await pilot.press("enter")
             await pilot.pause()
-            log = app.query_one("#chatlog", RichLog)
-            rendered = "\n".join(getattr(line, "text", str(line)) for line in log.lines)
-            # '/jobs' appears ONLY in the /help reply, not the welcome text.
+            rendered = "\n".join(
+                str(w.render()) for w in app.query("#transcript Static"))
+            # '/jobs' appears ONLY in the /help reply, not the banner/welcome.
             assert "/jobs" in rendered
+            assert "(^_^)? Commands" in rendered
     _run(go())
 
 

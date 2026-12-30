@@ -1,19 +1,19 @@
-"""zeroday OPERATIONS DECK — the chat-driven terminal interface.
+"""zeroday deck — Hermes-pattern terminal UI.
 
-Design language follows the modern agent-TUI contract (Hermes/OpenClaw):
-a slim one-line header, a transcript-centric chat where hunts and findings
-arrive as clean rows, an unboxed composer with a single prompt glyph, and a
-dim footer strip. No boxes-as-decoration; severity is the only loud color.
+Layout mirrors the Hermes Agent TUI (NousResearch hermes-agent, ui-tui):
 
-  header      zeroday · state · target (one line, right-aligned badge)
-  transcript  the conversation + hunt progress + finding rows
-  evidence    slim column of confirmed findings (severity dot + title)
-  composer    ❯ input
-  footer      agent stats · keys (dim, one line)
+1. **Banner** — block-letter wordmark with the gold→amber→bronze gradient,
+   then collapsible info sections (Tools open by default; Skills, System
+   Prompt and Guard & Scope collapsed), each with a ▸/▾ chevron toggle.
+2. **Transcript** — the conversation; hunts, chats and findings stream in as
+   rows and scroll.
+3. **Status line** — ``— ready | brain | hunts N · jobs M | clock | keys``.
+4. **Composer** — the ``❯`` glyph and an input carrying a dim Try-hint.
 
-Cross-platform via Textual. Hunts run in worker threads; the scheduler
-thread fires 24/7 jobs while the deck is open. A dead hunt never freezes
-the deck.
+The palette is Hermes' dark seed set verbatim (navy #101014, gold #FFD700,
+amber #FFBF00, bronze #CD7F32, cream #FFF8DC). Cross-platform via Textual;
+hunts and chat run in worker threads so a dead hunt never freezes the deck;
+the 24/7 scheduler lives in a daemon thread.
 """
 
 from __future__ import annotations
@@ -23,20 +23,60 @@ import threading
 import time
 from urllib.parse import urlsplit
 
+from rich.text import Text
 from textual import work
 from textual.app import App, ComposeResult
 from textual.binding import Binding
-from textual.containers import Container, Horizontal
-from textual.widgets import DataTable, Input, RichLog, Static
+from textual.containers import Horizontal, VerticalScroll
+from textual.widgets import Input, Static
 
 from .scheduler import Scheduler, add_job, load_jobs
+
+# ---- Hermes dark palette (ui-tui/src/theme.ts DARK_SEEDS, verbatim) ------- #
+BG = "#101014"
+SURFACE = "#1a1a2e"
+PRIMARY = "#FFD700"
+ACCENT = "#FFBF00"
+BORDER = "#CD7F32"
+TEXT = "#FFF8DC"
+MUTED = "#8a8a9a"
+STATUS_GOOD = "#8FBC8F"
+STATUS_WARN = "#FFD700"
+SEV = {"critical": "#FF6B6B", "high": "#FF8C00", "medium": "#FFD700",
+       "low": "#4dabf7", "info": MUTED}
+
+THEME_CSS = """
+Screen { background: #101014; color: #FFF8DC; }
+#transcript { padding: 0 1; }
+#banner { height: auto; padding: 0 1; }
+.section { height: auto; padding: 0 1; }
+.section:hover { background: #1a1a2e; }
+.chat-row { height: auto; padding: 0 1; }
+#statusline { height: 1; background: #1a1a2e; padding: 0 1; }
+#composer-wrap { height: 3; background: #101014; padding: 0 1; }
+#prompt-glyph { width: 2; content-align: left middle; color: #FFF8DC; text-style: bold; }
+#composer { border: none; background: #101014; }
+"""
+
+# Block-letter wordmark (ANSI Shadow), same face as the Hermes banner.
+LOGO_ART = [
+    "███████╗███████╗██████╗  ██████╗ ██████╗  █████╗ ██╗   ██╗",
+    "╚══███╔╝██╔════╝██╔══██╗██╔═══██╗██╔══██╗██╔══██╗╚██╗ ██╔╝",
+    "  ███╔╝ █████╗  ██████╔╝██║   ██║██║  ██║███████║ ╚████╔╝ ",
+    " ███╔╝  ██╔══╝  ██╔══██╗██║   ██║██║  ██║██╔══██║  ╚██╔╝  ",
+    "███████╗███████╗██║  ██║╚██████╔╝██████╔╝██║  ██║   ██║   ",
+    "╚══════╝╚══════╝╚═╝  ╚═╝ ╚═════╝ ╚═════╝ ╚═╝  ╚═╝   ╚═╝   ",
+]
+# Hermes LOGO_GRADIENT [0,0,1,1,2,2] over [primary, accent, border].
+LOGO_COLORS = [PRIMARY, PRIMARY, ACCENT, ACCENT, BORDER, BORDER]
+
+WELCOME = "Type your message or /help for commands."  # Hermes brand.welcome
 
 # A URL stops at whitespace, quotes and backticks (chat wrappers use them).
 _TARGET_RE = re.compile(r"https?://[^\s'\"`<>]+", re.IGNORECASE)
 # A bare host[:port][/path] typed on its own line is a target too.
 _HOST_RE = re.compile(r"^[a-z0-9.-]+(?::\d+)?(?:/\S*)?$", re.IGNORECASE)
 _HUNT_VERBS = ("hunt", "scan", "start", "attack")
-# Wrapping characters around a pasted target, plus trailing punctuation.
 _STRIP = "`\"' \t"
 _TRAIL = ".,;:!?)]}"
 
@@ -65,36 +105,93 @@ def _extract_target(text: str) -> str | None:
             candidate = bare
     if not candidate:
         return None
-    candidate = candidate.strip(_STRIP).rstrip(_TRAIL)
-    if not candidate.startswith(("http://", "https://")):
+    candidate = candidate.rstrip(_TRAIL)
+    if "://" not in candidate:
         candidate = "http://" + candidate
     try:
-        split = urlsplit(candidate)
+        parts = urlsplit(candidate)
     except ValueError:
         return None
-    if not split.netloc:
+    if not parts.netloc:
         return None
     return candidate
 
-# Muted phosphor theme: one accent green, everything else gray steps.
-# Red/orange/yellow are reserved for finding severities ONLY.
-THEME_CSS = """
-Screen { background: #0b0e0b; color: #b8c4b8; }
-#header { height: 1; background: #101610; padding: 0 1; }
-#chatlog { padding: 0 1; }
-#finding-table { width: 46; padding: 0 1; background: #0d120d;
-                 border-left: solid #1c2b1c; }
-#composer-wrap { height: 3; padding: 0 1; }
-#composer { border: none; background: #101610; }
-#footer { height: 1; background: #101610; color: #4a5a4a; padding: 0 1; }
-DataTable > .datatable--header { text-style: bold; color: #6f8f6f; }
-"""
 
-_SEV_DOT = {"critical": "[bold red]●[/]", "high": "[dark_orange]●[/]",
-            "medium": "[yellow]●[/]", "low": "[#5f87ff]●[/]",
-            "info": "[#4a5a4a]●[/]"}
-_SEV_STYLE = {"critical": "bold red", "high": "dark_orange",
-              "medium": "yellow", "low": "#5f87ff", "info": "#4a5a4a"}
+class BannerSection(Static):
+    """One collapsible banner section — Hermes ▸/▾ chevron toggle."""
+
+    def __init__(self, key: str, title: str, body: list[str], *,
+                 open: bool = False) -> None:
+        super().__init__(id=f"section-{key}", classes="section", markup=True)
+        self._title = title
+        self._body = list(body)
+        self._open = open
+
+    def on_mount(self) -> None:
+        self._render_section()
+
+    def _render_section(self) -> None:
+        chevron = "▾" if self._open else "▸"
+        out = f"[{ACCENT}]{chevron} {self._title}[/]"
+        if self._open and self._body:
+            out += "\n" + "\n".join(f"  [{MUTED}]{line}[/]" for line in self._body)
+        self.update(out)
+
+    def on_click(self) -> None:
+        self._open = not self._open
+        self._render_section()
+
+
+def _tool_lines() -> list[str]:
+    try:
+        from .agent_shell import build_tool_schemas
+        names = [s["function"]["name"] for s in build_tool_schemas()]
+    except Exception:
+        names = []
+    rows = []
+    for i in range(0, len(names), 6):
+        rows.append("  ".join(names[i:i + 6]))
+    return rows or ["(tool registry unavailable)"]
+
+
+def _skill_lines() -> list[str]:
+    try:
+        from .skills import SkillLibrary
+        skills = SkillLibrary().list()
+    except Exception:
+        skills = []
+    if not skills:
+        return ["(none yet — skills are learned as hunts complete)"]
+    rows = [f"{s.name} — {s.description}" for s in skills[:8]]
+    if len(skills) > 8:
+        rows.append(f"… and {len(skills) - 8} more")
+    return rows
+
+
+def _prompt_lines() -> list[str]:
+    try:
+        from .soul import load_soul
+        soul = (load_soul() or "").strip()
+    except Exception:
+        soul = ""
+    return soul.splitlines()[:10] if soul else ["(default operator prompt)"]
+
+
+def _guard_lines() -> list[str]:
+    try:
+        from .config import load_config
+        cfg = load_config()
+    except Exception:
+        cfg = {}
+    brain = cfg.get("provider") or "deterministic"
+    if cfg.get("model"):
+        brain += f" · {cfg['model']}"
+    return [
+        f"agent    {cfg.get('agent_name') or 'zeroday'}",
+        f"brain    {brain}",
+        "scope    target host only (+ --scope file)",
+        "guard    standard (PENTEST_GUARD to change)",
+    ]
 
 
 class Deck(App):
@@ -119,73 +216,80 @@ class Deck(App):
     # ------------------------------------------------------------ layout
 
     def compose(self) -> ComposeResult:
-        yield Static(id="header")
-        with Horizontal():
-            yield RichLog(id="chatlog", markup=True, wrap=True)
-            yield DataTable(id="finding-table")
-        with Container(id="composer-wrap"):
-            yield Input(placeholder="hunt http://target · /schedule <url> every 2h · /help",
-                        id="composer")
-        yield Static(id="footer")
+        with VerticalScroll(id="transcript"):
+            yield Static(self._banner_text(), id="banner", markup=True)
+            yield BannerSection("tools", "Tools", _tool_lines(), open=True)
+            yield BannerSection("skills", "Skills", _skill_lines())
+            yield BannerSection("prompt", "System Prompt", _prompt_lines())
+            yield BannerSection("guard", "Guard & Scope", _guard_lines())
+            yield Static(f"[{TEXT}]{WELCOME}[/]", id="welcome",
+                         classes="chat-row", markup=True)
+        yield Static("", id="statusline", markup=True)
+        with Horizontal(id="composer-wrap"):
+            yield Static("❯", id="prompt-glyph")
+            yield Input(placeholder='Try "hunt http://target"', id="composer")
+
+    @staticmethod
+    def _banner_text() -> str:
+        return "\n".join(f"[{color}]{line}[/]"
+                         for color, line in zip(LOGO_COLORS, LOGO_ART))
 
     def on_mount(self) -> None:
-        self._paint_header()
-        self._paint_footer()
-        table = self.query_one("#finding-table", DataTable)
-        table.add_columns("", "confirmed evidence")
-        table.cursor_type = "row"
-        table.show_header = True
-        self._say("[#4a5a4a]zeroday · autonomous offensive security[/]")
-        self._say("[#b8c4b8]How can I help you?[/] [#4a5a4a]talk to me — and "
-                  "when you're ready: [bold]hunt http://host[/] · "
-                  "[bold]/schedule <url> every 2h[/] · /help[/]")
+        self._paint_status()
         self._sched_thread = threading.Thread(target=self._scheduler.serve_forever,
                                               daemon=True)
         self._sched_thread.start()
         self.set_interval(5.0, self._tick)
         self.query_one("#composer", Input).focus()
 
-    # ------------------------------------------------------------ chrome
+    # ------------------------------------------------------------ status
 
-    def _paint_header(self) -> None:
-        tgt = self.target or "—"
-        state_style = {"idle": "#6f8f6f", "hunting": "dark_orange"}.get(
-            self.state, "#6f8f6f")
-        self.query_one("#header", Static).update(
-            f"[bold #33ff66]zeroday[/] [#4a5a4a]·[/] [{state_style}]{self.state}[/] "
-            f"[#4a5a4a]·[/] [#6f8f6f]{tgt}[/]")
-
-    def _paint_footer(self) -> None:
-        clock = time.strftime("%H:%M")
-        self.query_one("#footer", Static).update(
-            f" hunts {self.hunts_done} · jobs {len(load_jobs())} · {clock} · "
-            "^Q quit · ^L clear")
+    def _paint_status(self) -> None:
+        brain = "deterministic"
+        try:
+            llm = self._llm()
+            if getattr(llm, "enabled", False):
+                brain = getattr(llm, "model", None) or "llm"
+        except Exception:
+            pass
+        if self.state == "hunting":
+            state = f"[{STATUS_WARN}]— hunting[/]"
+        else:
+            state = f"[{STATUS_GOOD}]— ready[/]"
+        self.query_one("#statusline", Static).update(
+            f"{state} [{MUTED}]| {brain} | hunts {self.hunts_done} · "
+            f"jobs {len(load_jobs())} | {time.strftime('%H:%M')} | "
+            f"^Q quit · ^L clear[/]")
 
     def _tick(self) -> None:
-        self._paint_header()
-        self._paint_footer()
+        self._paint_status()
 
     def _sched_event(self, msg: str) -> None:
-        self.call_from_thread(self._say, f"[dark_orange]⏰[/] [#6f8f6f]{msg}[/]")
+        self.call_from_thread(self._say, f"[{ACCENT}]⏰[/] [{MUTED}]{msg}[/]")
+
+    # ------------------------------------------------------------ transcript
 
     def _say(self, text: str) -> None:
-        self.query_one("#chatlog", RichLog).write(text)
+        row = Static(Text.from_markup(text), classes="chat-row")
+        t = self.query_one("#transcript", VerticalScroll)
+        t.mount(row)
+        t.scroll_end(animate=False)
 
     def action_clear_chat(self) -> None:
-        self.query_one("#chatlog", RichLog).clear()
+        for row in self.query("#transcript .chat-row"):
+            row.remove()
+        # The welcome line is the transcript's floor — re-add it.
+        self._say(f"[{TEXT}]{WELCOME}[/]")
 
     # ------------------------------------------------------------ evidence
 
     def add_finding_rows(self, findings) -> None:
-        table = self.query_one("#finding-table", DataTable)
         for f in findings:
             sev = getattr(f, "severity", "info")
-            dot = _SEV_DOT.get(sev, _SEV_DOT["info"])
-            title = getattr(f, "title", "?")[:40]
-            table.add_row(dot, title)
-            self._say(f"  {dot} [{_SEV_STYLE.get(sev, '')}]{sev}[/] "
-                      f"[#b8c4b8]{getattr(f, 'title', '?')}[/] "
-                      f"[#4a5a4a]{getattr(f, 'endpoint', '')}[/]")
+            color = SEV.get(sev, MUTED)
+            self._say(f"  [{color}]●[/] [{color}]{sev}[/] "
+                      f"[{TEXT}]{getattr(f, 'title', '?')}[/] "
+                      f"[{MUTED}]{getattr(f, 'endpoint', '')}[/]")
 
     # ------------------------------------------------------------ input
 
@@ -194,7 +298,7 @@ class Deck(App):
         event.input.value = ""
         if not text:
             return
-        self._say(f"[bold #33ff66]❯[/] [#e8f0e8]{text}[/]")
+        self._say(f"[bold {ACCENT}]❯[/] [{TEXT}]{text}[/]")
         self._handle(text)
 
     def _handle(self, text: str) -> None:
@@ -204,33 +308,34 @@ class Deck(App):
             return
         if low in ("/help", "help"):
             self._say(
-                "[#6f8f6f]hunt <url>                  full engagement, now[/]\n"
-                "[#6f8f6f]/schedule <url> every 2h   24/7 recurring watch[/]\n"
-                "[#6f8f6f]/jobs /status /clear /quit[/]")
+                f"[{ACCENT}](^_^)? Commands[/]\n"
+                f"[{MUTED}]hunt <url>                  full engagement, now[/]\n"
+                f"[{MUTED}]/schedule <url> every 2h   24/7 recurring watch[/]\n"
+                f"[{MUTED}]/jobs /status /clear /quit[/]")
             return
         if low in ("/status", "status"):
             jobs = load_jobs()
-            self._say(f"[#6f8f6f]{self.state}[/] · target "
-                      f"[#6f8f6f]{self.target or '—'}[/] · hunts "
-                      f"{self.hunts_done} · jobs {len(jobs)}")
+            self._say(f"[{STATUS_GOOD}]— {self.state}[/] [{MUTED}]| target "
+                      f"{self.target or '—'} | hunts {self.hunts_done} · "
+                      f"jobs {len(jobs)}[/]")
             return
         if low == "/jobs":
             jobs = load_jobs()
             if not jobs:
-                self._say("[#4a5a4a]nothing scheduled.[/]")
+                self._say(f"[{MUTED}]nothing scheduled.[/]")
             for j in jobs:
-                self._say(f"  [#6f8f6f]{j['target']}[/] · every "
+                self._say(f"  [{TEXT}]{j['target']}[/] [{MUTED}]· every "
                           f"{j['every_seconds'] // 60}m · last: "
-                          f"{j.get('last_status', 'never')}")
+                          f"{j.get('last_status', 'never')}[/]")
             return
         m = re.match(r"/schedule\s+(\S+)\s+(every\s+\S+.*)", low)
         if m:
             job = add_job(m.group(1), m.group(2))
             if job is None:
-                self._say("[red]bad interval — try 'every 30m'[/]")
+                self._say(f"[{SEV['high']}]bad interval — try 'every 30m'[/]")
             else:
-                self._say(f"[#33ff66]scheduled[/] [#6f8f6f]{job['target']}[/] "
-                          f"· every {job['every_seconds'] // 60}m")
+                self._say(f"[{STATUS_GOOD}]scheduled[/] [{TEXT}]{job['target']}[/] "
+                          f"[{MUTED}]· every {job['every_seconds'] // 60}m[/]")
             return
         target = _extract_target(text)
         if target:
@@ -242,8 +347,8 @@ class Deck(App):
 
     def _llm(self):
         """The deck's chat brain, built lazily from the env the CLI bridged
-        (apply_llm_config runs before the deck starts). Disabled LLM → None-ish
-        deterministic path; never raises."""
+        (apply_llm_config runs before the deck starts). Disabled LLM → the
+        deterministic path answers instead; never raises."""
         if self._chat_llm is None:
             from .llm import LLM, configured_router
             llm = LLM()
@@ -257,14 +362,14 @@ class Deck(App):
         except Exception:
             llm = None
         if llm is not None and getattr(llm, "enabled", False):
-            self._say("[#4a5a4a]…[/]")
+            self._say(f"[{MUTED}]…[/]")
             self._chat_reply(text, llm)
         else:
             self._say(
-                "[#b8c4b8]I'm listening.[/] [#4a5a4a]No model key is configured, "
-                "so I'm in deterministic mode — say [bold]hunt http://host[/] to "
-                "start an engagement, run [bold]zeroday setup[/] to give me a "
-                "brain, or /help for commands.[/]")
+                f"[{TEXT}]I'm here.[/] [{MUTED}]No model key is configured, "
+                f"so I'm in deterministic mode — say [bold]hunt http://host[/] "
+                f"to start a hunt, run [bold]zeroday setup[/] to give me a "
+                f"brain, or /help for commands.[/]")
 
     @work(thread=True)
     def _chat_reply(self, text: str, llm) -> None:
@@ -275,33 +380,29 @@ class Deck(App):
             text, temperature=0.3, max_tokens=300)
         self.call_from_thread(
             self._say,
-            f"[#b8c4b8]{reply or '(no reply — brain unreachable; deterministic mode still hunts fine)'}[/]")
+            f"[{TEXT}]{reply or '(no reply — brain unreachable; deterministic mode still hunts fine)'}[/]")
 
     # ------------------------------------------------------------ hunting
 
     def _start_hunt(self, target: str) -> None:
         if self.state != "idle":
-            self._say("[dark_orange]a hunt is already running[/]")
+            self._say(f"[{SEV['high']}]a hunt is already running[/]")
             return
         self.target = target
         self.state = "hunting"
-        self._paint_header()
-        self._say(f"[#4a5a4a]▸ hunt ·[/] [#6f8f6f]{target}[/]")
+        self._paint_status()
+        self._say(f"[{MUTED}]▸ hunt ·[/] [{TEXT}]{target}[/]")
         self._run_hunt(target)
 
     @work(thread=True)
     def _run_hunt(self, target: str) -> None:
         from .agent import PentestAgent
-        from .llm import LLM, configured_router
         started = time.time()
         try:
             # The CLI bridges the wizard's brain into the env before the deck
             # starts (apply_llm_config); LLM() reads that env and stays
             # disabled when no key exists, so deterministic mode is untouched.
-            llm = LLM()
-            router = configured_router(llm)
-            if len(router.engines) > 1:
-                llm = router
+            llm = self._llm()
             agent = PentestAgent(target, out_dir="./reports/deck", llm=llm)
             result = agent.run()
             findings = result.get("findings", [])
@@ -312,17 +413,17 @@ class Deck(App):
             self.call_from_thread(self.add_finding_rows, findings)
             self.call_from_thread(
                 self._say,
-                f"[#33ff66]✔ hunt complete[/] [#4a5a4a]·[/] {n} findings, "
-                f"{conf} confirmed, {dur:.0f}s "
-                f"[#4a5a4a]· reports in ./reports/deck/[/]")
+                f"[{STATUS_GOOD}]— done[/] [{MUTED}]| {n} findings, "
+                f"{conf} confirmed, {dur:.0f}s | reports in ./reports/deck/[/]")
         except Exception as e:
             self.call_from_thread(
-                self._say, f"[red]✖ hunt failed[/] [#6f8f6f]{type(e).__name__}: {e}[/]")
+                self._say,
+                f"[{SEV['critical']}]✖ hunt failed[/] "
+                f"[{MUTED}]{type(e).__name__}: {e}[/]")
         finally:
             self.hunts_done += 1
             self.state = "idle"
-            self.call_from_thread(self._paint_header)
-            self.call_from_thread(self._paint_footer)
+            self.call_from_thread(self._paint_status)
 
 
 def main() -> None:  # pragma: no cover - entry point
