@@ -17,15 +17,17 @@ Config file (``~/.zeroday/config.json``)::
                                // kimi, anthropic, custom
       "model": "",
       "base_url": "",
+      "api_key": "",          // written with 0600 perms; env vars always win
       "created_at": 1798000000.0
     }
 
 Everything is optional; an empty provider means deterministic mode, which is
-a complete agent on its own.
+a complete agent on its own. Re-run the wizard any time with ``zeroday setup``.
 """
 
 from __future__ import annotations
 
+import getpass
 import json
 import sys
 import time
@@ -50,6 +52,51 @@ _PROVIDER_KEY_HINTS = {
     "custom": "PENTEST_LLM_API_KEY",
 }
 
+# Where a wizard-collected key is bridged at startup: the generic var every
+# preset accepts (except anthropic) plus the provider's own primary var, so
+# doctor/reports show the engine as configured under its canonical name.
+_PROVIDER_KEY_ENV = {
+    "openai": "OPENAI_API_KEY",
+    "deepseek": "PENTEST_LLM_DEEPSEEK_API_KEY",
+    "openrouter": "PENTEST_LLM_OPENROUTER_API_KEY",
+    "ollama": "PENTEST_LLM_OLLAMA_API_KEY",
+    "kimi": "PENTEST_LLM_KIMI_API_KEY",
+    "anthropic": "PENTEST_LLM_ANTHROPIC_API_KEY",
+    "custom": "PENTEST_LLM_API_KEY",
+}
+
+_PROVIDER_DEFAULT_MODEL = {
+    "openai": "gpt-4o-mini",
+    "deepseek": "deepseek-chat",
+    "openrouter": "openai/gpt-4o-mini",
+    "ollama": "llama3.1",
+    "kimi": "kimi-k3",
+    "anthropic": "claude-sonnet-4-5",
+    "custom": "",
+}
+
+
+def resolve_provider(choice: str) -> str | None:
+    """Map a wizard answer to a provider key.
+
+    Accepts the menu number (``"5"``), the provider name (``"kimi"``,
+    case-insensitive), or ``"none"``/``""`` for deterministic mode. Returns
+    ``None`` for input that is neither, so the wizard can re-ask instead of
+    silently dropping the brain.
+    """
+    c = choice.strip().lower()
+    if c in ("", "0", "none", "deterministic"):
+        return ""
+    if c in _PROVIDERS:
+        return c
+    try:
+        idx = int(c)
+    except ValueError:
+        return None
+    if 0 <= idx < len(_PROVIDERS):
+        return _PROVIDERS[idx]
+    return None
+
 
 def load_config() -> dict:
     """Read the persisted config; corrupt or missing files degrade to defaults."""
@@ -60,6 +107,7 @@ def load_config() -> dict:
         "provider": "",
         "model": "",
         "base_url": "",
+        "api_key": "",
         "created_at": None,
     }
     try:
@@ -77,6 +125,12 @@ def save_config(cfg: dict) -> None:
     CONFIG_DIR.mkdir(parents=True, exist_ok=True)
     cfg = dict(cfg, version=CONFIG_VERSION)
     CONFIG_PATH.write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
+    try:
+        # The config can hold an API key — keep it owner-only on POSIX.
+        import os
+        os.chmod(CONFIG_PATH, 0o600)
+    except OSError:
+        pass
 
 
 def is_first_run() -> bool:
@@ -91,6 +145,21 @@ def _ask(prompt: str, default: str = "") -> str:
         print()
         return default
     return answer or default
+
+
+def _ask_secret(prompt: str, keep_existing: bool = False) -> str:
+    """Masked key prompt. Blank means 'keep the stored key' when there is one."""
+    hint = " [stored — Enter to keep]" if keep_existing else ""
+    try:
+        answer = getpass.getpass(f"  {prompt}{hint}: ").strip()
+    except (EOFError, KeyboardInterrupt):
+        print()
+        return ""
+    except Exception:
+        # getpass can fail on exotic terminals; fall back to a visible prompt
+        # rather than skipping the key entirely.
+        return _ask(prompt)
+    return answer
 
 
 def _layer_soul(agent_name: str, persona: str) -> None:
@@ -118,15 +187,18 @@ def run_first_run_wizard() -> dict:
             save_config(cfg)
         return cfg
 
+    prev = load_config()  # prefill when re-run via `zeroday setup`
+
     print()
     print("  zeroday — first-run setup")
     print("  -------------------------")
     print("  One time only. Everything here is changeable later in")
-    print(f"  {CONFIG_PATH} and ~/.zeroday/SOUL.md.")
+    print(f"  {CONFIG_PATH} and ~/.zeroday/SOUL.md, or by re-running: zeroday setup")
     print()
 
-    agent_name = _ask("Agent name", "zeroday")
+    agent_name = _ask("Agent name", prev.get("agent_name") or "zeroday")
     persona = _ask("Persona (one line — how the agent should operate)",
+                   prev.get("persona") or
                    "senior autonomous pentest agent: methodical, evidence-first, "
                    "never reports an unverified claim")
     print()
@@ -134,19 +206,37 @@ def run_first_run_wizard() -> dict:
     for i, p in enumerate(_PROVIDERS):
         label = p or "none (deterministic)"
         print(f"    {i}. {label}")
-    choice = _ask("Provider number", "0")
-    try:
-        provider = _PROVIDERS[int(choice)]
-    except (ValueError, IndexError):
-        provider = ""
+    prev_provider = prev.get("provider") or ""
+    while True:
+        choice = _ask("Provider number or name", prev_provider or "0")
+        provider = resolve_provider(choice)
+        if provider is not None:
+            break
+        print(f"  ! {choice!r} is not a provider — pick a number 0-{len(_PROVIDERS) - 1} "
+              f"or a name ({', '.join(p for p in _PROVIDERS if p)}).")
 
-    model = base_url = ""
+    model = base_url = api_key = ""
     if provider:
-        model = _ask("Model", "gpt-4o-mini" if provider in ("", "openai") else "")
-        base_url = _ask("Base URL (blank for provider default)", "")
+        model = _ask("Model", prev.get("model") or
+                     _PROVIDER_DEFAULT_MODEL.get(provider, ""))
+        base_url = _ask("Base URL (blank for provider default)",
+                        prev.get("base_url") or "")
         hint = _PROVIDER_KEY_HINTS.get(provider, "")
-        if hint:
-            print(f"  -> set {hint} in your environment before hunting.")
+        if provider == "ollama":
+            print(f"  -> {hint}.")
+        else:
+            api_key = _ask_secret(
+                f"API key ({hint}; stored in {CONFIG_PATH}, env vars override)",
+                keep_existing=bool(prev.get("api_key")))
+            if not api_key:
+                api_key = prev.get("api_key", "")
+            if not api_key:
+                print("  ! no key — the brain stays OFF (deterministic mode) "
+                      "until you add one: `zeroday setup` or set "
+                      f"{hint or 'PENTEST_LLM_API_KEY'} in the environment.")
+            else:
+                print("  ✓ key stored (owner-only file). env vars with the same "
+                      "name still override it.")
 
     cfg = {
         "version": CONFIG_VERSION,
@@ -155,12 +245,17 @@ def run_first_run_wizard() -> dict:
         "provider": provider,
         "model": model,
         "base_url": base_url,
-        "created_at": time.time(),
+        "api_key": api_key,
+        "created_at": prev.get("created_at") or time.time(),
     }
     save_config(cfg)
     _layer_soul(agent_name, persona)
     print()
-    print(f"  {agent_name} is configured. Say what you want hunted.")
+    brain = (f"{provider} · {model or 'default model'}"
+             + ("" if api_key or provider == "ollama" else " (no key yet)")) \
+        if provider else "deterministic (no LLM)"
+    print(f"  {agent_name} is configured — brain: {brain}. "
+          "Say what you want hunted.")
     print()
     return cfg
 
@@ -172,9 +267,19 @@ def apply_llm_config(cfg: dict) -> None:
     config file, and CLI flags win over both (handled by the caller).
     """
     import os
-    if cfg.get("provider"):
-        os.environ.setdefault("PENTEST_LLM_PROVIDER", cfg["provider"])
+    provider = cfg.get("provider") or ""
+    if provider:
+        os.environ.setdefault("PENTEST_LLM_PROVIDER", provider)
     if cfg.get("model"):
         os.environ.setdefault("PENTEST_LLM_MODEL", cfg["model"])
     if cfg.get("base_url"):
         os.environ.setdefault("PENTEST_LLM_BASE_URL", cfg["base_url"])
+    key = cfg.get("api_key") or ""
+    if key:
+        # Generic var first (accepted by every OpenAI-compatible preset),
+        # then the provider's canonical var (covers anthropic, whose preset
+        # does not read PENTEST_LLM_API_KEY).
+        os.environ.setdefault("PENTEST_LLM_API_KEY", key)
+        primary = _PROVIDER_KEY_ENV.get(provider)
+        if primary:
+            os.environ.setdefault(primary, key)

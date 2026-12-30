@@ -138,7 +138,8 @@ def test_tool_handlers_dispatch(tmp_path):
     from zeroday.agent import PentestAgent
     agent = PentestAgent("http://127.0.0.1:1", out_dir=str(tmp_path),
                          use_toolchain=False, enable_browser=False,
-                         enable_smuggling=False, enable_race=False)
+                         enable_smuggling=False, enable_race=False,
+                         source_dir=str(tmp_path))
     ex = ToolExecutor(agent)
     f = tmp_path / "x.py"
     f.write_text("a\nb\nc\n")

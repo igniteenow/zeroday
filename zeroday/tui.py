@@ -21,6 +21,7 @@ from __future__ import annotations
 import re
 import threading
 import time
+from urllib.parse import urlsplit
 
 from textual import work
 from textual.app import App, ComposeResult
@@ -30,7 +31,50 @@ from textual.widgets import DataTable, Input, RichLog, Static
 
 from .scheduler import Scheduler, add_job, load_jobs
 
-_TARGET_RE = re.compile(r"https?://[^\s'\"]+", re.IGNORECASE)
+# A URL stops at whitespace, quotes and backticks (chat wrappers use them).
+_TARGET_RE = re.compile(r"https?://[^\s'\"`<>]+", re.IGNORECASE)
+# A bare host[:port][/path] typed on its own line is a target too.
+_HOST_RE = re.compile(r"^[a-z0-9.-]+(?::\d+)?(?:/\S*)?$", re.IGNORECASE)
+_HUNT_VERBS = ("hunt", "scan", "start", "attack")
+# Wrapping characters around a pasted target, plus trailing punctuation.
+_STRIP = "`\"' \t"
+_TRAIL = ".,;:!?)]}"
+
+
+def _extract_target(text: str) -> str | None:
+    """Pull a hunt target out of a deck message, or ``None``.
+
+    A target is only taken from (a) a hunt/scan/start/attack command or
+    (b) a message that is *nothing but* a bare URL or host — pasted wrappers
+    like ``@url:`https://target``` never start a hunt. Backticks, quotes and
+    trailing punctuation are stripped, and the result must survive urlsplit
+    with a scheme and netloc.
+    """
+    text = text.strip()
+    if not text:
+        return None
+    first = text.split(None, 1)[0].lower().lstrip("/")
+    candidate = None
+    if first in _HUNT_VERBS:
+        m = _TARGET_RE.search(text)
+        if m:
+            candidate = m.group(0)
+    else:
+        bare = text.strip(_STRIP)
+        if _TARGET_RE.fullmatch(bare) or _HOST_RE.fullmatch(bare):
+            candidate = bare
+    if not candidate:
+        return None
+    candidate = candidate.strip(_STRIP).rstrip(_TRAIL)
+    if not candidate.startswith(("http://", "https://")):
+        candidate = "http://" + candidate
+    try:
+        split = urlsplit(candidate)
+    except ValueError:
+        return None
+    if not split.netloc:
+        return None
+    return candidate
 
 # Muted phosphor theme: one accent green, everything else gray steps.
 # Red/orange/yellow are reserved for finding severities ONLY.
@@ -186,11 +230,9 @@ class Deck(App):
                 self._say(f"[#33ff66]scheduled[/] [#6f8f6f]{job['target']}[/] "
                           f"· every {job['every_seconds'] // 60}m")
             return
-        m = _TARGET_RE.search(text)
-        if m and (any(w in low for w in ("hunt", "start", "scan", "attack",
-                                         "pentest", "go", "target"))
-                  or self.state == "idle"):
-            self._start_hunt(m.group(0))
+        target = _extract_target(text)
+        if target:
+            self._start_hunt(target)
             return
         self._say("[#4a5a4a]give me a target — hunt http://host — or /help[/]")
 
@@ -208,10 +250,18 @@ class Deck(App):
 
     @work(thread=True)
     def _run_hunt(self, target: str) -> None:
-        from .agent import Agent
+        from .agent import PentestAgent
+        from .llm import LLM, configured_router
         started = time.time()
         try:
-            agent = Agent(target, out_dir="./reports/deck")
+            # The CLI bridges the wizard's brain into the env before the deck
+            # starts (apply_llm_config); LLM() reads that env and stays
+            # disabled when no key exists, so deterministic mode is untouched.
+            llm = LLM()
+            router = configured_router(llm)
+            if len(router.engines) > 1:
+                llm = router
+            agent = PentestAgent(target, out_dir="./reports/deck", llm=llm)
             result = agent.run()
             findings = result.get("findings", [])
             n = len(findings)

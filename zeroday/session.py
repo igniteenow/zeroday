@@ -14,8 +14,8 @@ registers its own throwaway account and logs in as itself.
 from __future__ import annotations
 
 import json
-import random
 import re
+import secrets
 import string
 
 from .http_client import HttpClient
@@ -40,7 +40,7 @@ _TOKEN_KEYS = ("token", "access_token", "accessToken", "id_token", "jwt",
 
 
 def _rand_email() -> str:
-    suffix = "".join(random.choice(string.ascii_lowercase + string.digits) for _ in range(10))
+    suffix = "".join(secrets.choice(string.ascii_lowercase + string.digits) for _ in range(10))
     return f"robo.{suffix}@robo-test.local"
 
 
@@ -156,7 +156,7 @@ class Session:
                 break
 
         email = _rand_email()
-        password = "R0boTest!" + "".join(random.choice(string.ascii_letters + string.digits) for _ in range(8))
+        password = "R0boTest!" + "".join(secrets.choice(string.ascii_letters + string.digits) for _ in range(8))
 
         # 1. Register.
         for path in self._register_candidates(surface, endpoints)[:4]:

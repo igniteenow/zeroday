@@ -52,11 +52,17 @@ class HttpClient:
         rate_limit: float = 0.15,
         timeout: float = 10.0,
         verify_tls: bool = False,
+        scope: Any | None = None,
     ) -> None:
         self.base_url = base_url.rstrip("/")
         self.rate_limit = rate_limit
         self.timeout = timeout
         self.verify_tls = verify_tls
+        # When set (the agent always sets it), every request is re-resolved and
+        # checked against scope immediately before the dial — DNS rebinding to
+        # a metadata/private address is refused even though the hostname string
+        # itself is in scope.
+        self.scope = scope
         self.session = requests.Session()
         self.session.headers.update(DEFAULT_HEADERS)
         self.transcript: list[Record] = []
@@ -153,8 +159,14 @@ class HttpClient:
         """
         if not url.startswith(("http://", "https://")):
             url = urljoin(self.base_url + "/", url.lstrip("/"))
-        self._throttle()
         merged = {**DEFAULT_HEADERS, **(headers or {})}
+        if self.scope is not None:
+            allowed, _ips, reason = self.scope.egress_resolved_allowed(url)
+            if not allowed:
+                self._record(method, url, merged, None,
+                             error=f"scope egress refused: {reason}")
+                return None
+        self._throttle()
         try:
             resp = self.session.request(
                 method,

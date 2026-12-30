@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import ipaddress
 import re
+import socket
 from urllib.parse import urlsplit
 
 _LOOPBACK_NAMES = {"localhost", "localhost.localdomain"}
@@ -408,6 +409,48 @@ class Scope:
         if self.is_metadata_ip(host) or _is_private_host(host):
             return _is_private_host(self.target_host)
         return True
+
+    @staticmethod
+    def resolve_ips(host: str) -> list[str]:
+        """All current A/AAAA addresses for ``host`` ([] when it does not resolve)."""
+        if _is_ip(host):
+            return [host]
+        try:
+            infos = socket.getaddrinfo(host, None, type=socket.SOCK_STREAM)
+        except (OSError, UnicodeError):
+            return []
+        return sorted({str(info[4][0]) for info in infos})
+
+    def egress_resolved_allowed(self, url: str, probe: bool = False) -> tuple[bool, list[str], str]:
+        """Scope check on the *resolved* addresses, not just the host string.
+
+        DNS-rebinding defense: an in-scope hostname is re-resolved immediately
+        before the dial; if any answer is a metadata / link-local / private
+        address (and the engagement target is not itself on such a range), the
+        request is refused. Returns ``(allowed, resolved_ips, reason)``.
+        """
+        host = _parse_host(url)
+        if not host:
+            return False, [], f"unparseable (fail-closed): {url!r}"
+        if not self._host_allowed(host):
+            return False, [], f"{host} outside scope {sorted(self.allowed)}"
+        ips = self.resolve_ips(host)
+        if not ips:
+            return False, [], f"{host} did not resolve"
+        if probe:
+            return True, ips, "probe mode"
+        for ip in ips:
+            addr = _to_ip(ip)
+            if addr is None:
+                return False, ips, f"unparseable resolved address {ip!r}"
+            if self.target_is_loopback:
+                if not addr.is_loopback:
+                    return False, ips, f"{host} re-resolved off-loopback: {ip}"
+                continue
+            if (self.is_metadata_ip(ip) or _is_private_host(ip)) and \
+                    not _is_private_host(self.target_host):
+                return False, ips, f"{host} re-resolved to internal address {ip}"
+        return True, ips, "ok"
 
     # ------------------------------------------------------------------ #
     # reporting

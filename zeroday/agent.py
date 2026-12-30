@@ -39,6 +39,7 @@ from .raw_http import RawHTTP
 from .recon import recon
 from .report import to_html, to_json, to_markdown
 from .research import ResearchEngine
+from .scope import Scope
 from .session import Session
 from .skills import SkillLibrary
 from .toolchain import collect as collect_toolchain
@@ -125,6 +126,20 @@ class PentestAgent:
         self.llm = llm
         self.use_toolchain = use_toolchain
         self.scope_file = scope_file
+        # The engagement scope is built once and bound to the HTTP client, so
+        # every request — including LLM-driven ones — is checked against the
+        # resolved address at dial time (DNS-rebinding safe), not just matched
+        # as a string. A scope file widens the allowed set with extra hosts.
+        extra_allowed: list[str] = []
+        if scope_file:
+            try:
+                with open(scope_file, encoding="utf-8") as fh:
+                    extra_allowed = [ln.strip() for ln in fh
+                                     if ln.strip() and not ln.lstrip().startswith("#")]
+            except OSError:
+                extra_allowed = []
+        self.scope = Scope.from_target(target, extra_allowed=extra_allowed)
+        self.client.scope = self.scope
         self.wordlist = wordlist
         self.enable_smuggling = enable_smuggling
         self.enable_race = enable_race
@@ -999,6 +1014,23 @@ class PentestAgent:
             if (ev is None or not ev.url or not ev.method or ev.method == "INTERNAL"
                     or ev.status is None):
                 continue
+            # Scope re-check before replay: evidence can be authored by an
+            # LLM-written module, so reproduce-before-report must never fire a
+            # request at a host the engagement is not authorized to touch.
+            scope = getattr(self, "scope", None)
+            if scope is not None:
+                ok_url, reason = scope.check_url(ev.url)
+                ok_egress, _ips, eg_reason = scope.egress_resolved_allowed(ev.url)
+                if not (ok_url and ok_egress):
+                    f.confidence = "suspected"
+                    if "scope-recheck-blocked" not in f.tags:
+                        f.tags.append("scope-recheck-blocked")
+                    self.info.setdefault("scope_blocks", []).append(
+                        {"kind": "verify-replay",
+                         "detail": f"{ev.url} — {reason if not ok_url else eg_reason}"})
+                    checked += 1
+                    downgraded += 1
+                    continue
             try:
                 headers = dict(ev.request_headers or {})
                 if ev.request_body and not any(k.lower() == "content-type" for k in headers):

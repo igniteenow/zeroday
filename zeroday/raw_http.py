@@ -23,6 +23,11 @@ import time
 from dataclasses import dataclass, field
 from urllib.parse import urlsplit
 
+# Fail-closed accumulation bounds: a peer that never terminates its headers
+# (or streams an endless body) must not grow memory without limit.
+MAX_HEADER_BYTES = 1 * 1024 * 1024   # 1 MiB of response headers
+MAX_BODY_BYTES = 16 * 1024 * 1024    # 16 MiB of response body
+
 
 @dataclass
 class RawResponse:
@@ -231,6 +236,10 @@ class RawConnection:
         try:
             self.sock.sendall(request)
             data = self._read_until_headers()
+            if data is None:
+                # Header bytes exceeded MAX_HEADER_BYTES — fail closed.
+                self.closed = True
+                return None
             if not data:
                 return None
             head, _, rest = data.partition(b"\r\n\r\n")
@@ -246,14 +255,27 @@ class RawConnection:
                     k, v = line.split(b":", 1)
                     headers[k.decode("latin1", "replace").strip().lower()] = v.decode("latin1", "replace").strip()
             body = self._read_body(rest, headers)
+            if body is None:
+                # Body exceeded MAX_BODY_BYTES — fail closed.
+                self.closed = True
+                return None
             return RawResponse(status, reason, headers, body, data + body, 0.0)
-        except OSError:
+        except (OSError, ValueError):
+            # OSError: socket failure. ValueError: malformed status line
+            # (int(parts[1])) — fail closed instead of escaping.
             self.closed = True
             return None
 
-    def _read_until_headers(self) -> bytes:
+    def _read_until_headers(self) -> bytes | None:
+        """Accumulate header bytes up to MAX_HEADER_BYTES.
+
+        Returns the buffer, or None (fail closed) if the cap is exceeded so a
+        peer that never terminates its headers cannot grow memory without bound.
+        """
         buf = b""
         while b"\r\n\r\n" not in buf:
+            if len(buf) > MAX_HEADER_BYTES:
+                return None
             try:
                 chunk = self.sock.recv(65536)
             except socket.timeout:
@@ -263,14 +285,22 @@ class RawConnection:
             buf += chunk
         return buf
 
-    def _read_body(self, rest: bytes, headers: dict[str, str]) -> bytes:
+    def _read_body(self, rest: bytes, headers: dict[str, str]) -> bytes | None:
+        """Read the response body up to MAX_BODY_BYTES; None if the cap is hit."""
         body = rest
+        if len(body) > MAX_BODY_BYTES:
+            return None
         te = headers.get("transfer-encoding", "").lower()
         if te == "chunked":
             while True:
+                if len(body) > MAX_BODY_BYTES:
+                    return None
                 line_end = body.find(b"\r\n")
                 if line_end == -1:
-                    body += self._recv_more()
+                    more = self._recv_more()
+                    if not more:
+                        break
+                    body += more
                     continue
                 try:
                     size = int(body[:line_end].split(b";", 1)[0].strip(), 16)
@@ -279,11 +309,15 @@ class RawConnection:
                 if size == 0:
                     break
                 needed = line_end + 2 + size + 2
+                if needed > MAX_BODY_BYTES:
+                    return None
                 while len(body) < needed:
                     more = self._recv_more()
                     if not more:
                         return body
                     body += more
+                    if len(body) > MAX_BODY_BYTES:
+                        return None
                 body = body[needed:]
                 # after a 0-size chunk there may be a trailer + CRLF; stop there
         else:
@@ -293,11 +327,15 @@ class RawConnection:
                     n = int(cl)
                 except ValueError:
                     n = 0
+                if n > MAX_BODY_BYTES:
+                    return None
                 while len(body) < n:
                     more = self._recv_more()
                     if not more:
                         break
                     body += more
+                    if len(body) > MAX_BODY_BYTES:
+                        return None
                 body = body[:n]
         return body
 

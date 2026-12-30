@@ -13,6 +13,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import sys
 from datetime import datetime, timezone
 from urllib.parse import urlsplit
@@ -21,6 +22,19 @@ from .agent import PentestAgent
 from .ai_attack import AIAgentAttack
 from .llm import LLM, configured_router
 from .report import to_html, to_json, to_markdown
+
+# ANSI escape sequences (CSI/OSC/single-char) plus any stray ESC + C0/C1
+# control bytes. Finding titles, endpoints and confidence strings are
+# target-controlled text — a hostile page can embed escapes that wipe or
+# rewrite the operator's terminal. Strip them at the print boundary.
+_ANSI_RE = re.compile(
+    r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][\s\S]*?(?:\x07|\x1b\\)|[@-Z\\-_])")
+_CTRL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]")
+
+
+def _clean(text) -> str:
+    """Strip ANSI escape sequences and control bytes from untrusted text."""
+    return _CTRL_RE.sub("", _ANSI_RE.sub("", str(text)))
 
 SEV_EMOJI = {"critical": "🔴", "high": "🟠", "medium": "🟡", "low": "🔵", "info": "⚪"}
 
@@ -146,8 +160,8 @@ def _print_web_results(result: dict) -> None:
     print(f"\n{bold('Findings detail')} — "
           f"{len(findings)} total, each with captured evidence")
     for f in findings:
-        print(f"\n[{sev(f.severity.upper(), f.severity)}] {f.title}")
-        print(f"  {f.endpoint}  ({f.confidence})")
+        print(f"\n[{sev(f.severity.upper(), f.severity)}] {_clean(f.title)}")
+        print(f"  {_clean(f.endpoint)}  ({_clean(f.confidence)})")
 
     # Decision transparency: bug-class coverage, research actions, chains.
     info = result.get("info") or {}
@@ -162,11 +176,12 @@ def _print_web_results(result: dict) -> None:
         print(f"=== Chains composed: {len(chains)} multi-bug attack path(s) ===")
         for c in chains:
             print(f"  🔗 [{sev(c.severity.upper(), c.severity)}] "
-                  f"{c.title.split('—')[0].strip()} ({c.confidence})")
+                  f"{_clean(c.title.split('—')[0].strip())} ({_clean(c.confidence)})")
     research = (info.get("research") or {}).get("notes") or []
     if research:
+        triggers = sorted({_clean(n.get("trigger", "?")) for n in research})
         print(f"=== Research: {len(research)} lookup(s) "
-              f"({', '.join(sorted({n.get('trigger', '?') for n in research}))}) ===")
+              f"({', '.join(triggers)}) ===")
     print("\n" + scorecard(result))
 
 
@@ -261,6 +276,11 @@ def _main_impl(argv: list[str] | None = None) -> int:
         argv = sys.argv[1:]
     else:
         argv = list(argv)
+    # `zeroday setup` re-runs the first-run wizard (name, persona, brain).
+    if argv and argv[0] == "setup":
+        from .config import run_first_run_wizard
+        run_first_run_wizard()
+        return 0
     # `zeroday shell <target>` is an alias for `--interactive <target>`.
     if argv and argv[0] == "shell":
         argv = ["--interactive"] + argv[1:]

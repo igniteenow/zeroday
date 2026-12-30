@@ -288,8 +288,8 @@ def to_html(findings: list[Finding], info: dict, target: str) -> str:
         rows.append(
             f"""
             <div class="finding">
-              <span class="sev" style="background:{color}">{f.severity.upper()}</span>
-              <span class="conf">{f.confidence}</span>
+              <span class="sev" style="background:{color}">{html.escape(f.severity.upper())}</span>
+              <span class="conf">{html.escape(f.confidence)}</span>
               <h3>{html.escape(f.title)}</h3>
               <div class="meta">category: {html.escape(f.category)} · {html.escape(f.endpoint)}</div>
               <p>{html.escape(f.description)}</p>
@@ -300,7 +300,7 @@ def to_html(findings: list[Finding], info: dict, target: str) -> str:
             """
         )
     summary_cells = "".join(
-        f'<div class="cell"><b>{k}</b><br>{v}</div>' for k, v in s.items()
+        f'<div class="cell"><b>{html.escape(str(k))}</b><br>{html.escape(str(v))}</div>' for k, v in s.items()
     )
     tech = ", ".join(sorted(set(info.get("tech", [])))) or "—"
     waf = ", ".join(sorted(set(info.get("waf", [])))) or "—"

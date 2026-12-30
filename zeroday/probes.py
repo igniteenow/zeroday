@@ -588,12 +588,14 @@ def probe_idor(client: HttpClient, endpoints: list[str]) -> list[Finding]:
         # observable demonstration that per-object data is served without an
         # authorization check (classic IDOR), not just an endpoint that exists.
         neighbor = None
+        neighbor_id: int | None = None
         for cand in (nid - 1, nid + 1):
             if cand < 1:
                 continue
             r = client.get(f"{base}{stem}{cand}")
             if r is not None and r.status_code == 200:
                 neighbor = r
+                neighbor_id = cand
                 break
         if neighbor is None:
             continue
@@ -605,7 +607,7 @@ def probe_idor(client: HttpClient, endpoints: list[str]) -> list[Finding]:
                 category="broken-access-control",
                 endpoint=f"{base}{stem}<id>",
                 description=(
-                    f"Object `{stem}{nid}` and adjacent object `{stem}{nid + 1 if nid + 1 > nid else nid - 1}` "
+                    f"Object `{stem}{nid}` and adjacent object `{stem}{neighbor_id}` "
                     f"both return HTTP 200 with {'different' if bodies_differ else 'the same'} "
                     "content and no observable authorization check."
                 ),

@@ -158,7 +158,11 @@ def get_tls_cert(host: str, port: int = 443, timeout: float = 5.0) -> dict | Non
                 der = tls.getpeercert(binary_form=True)
     except Exception:
         return None
-    cert = ssl._ssl._test_decode_cert(der)  # type: ignore[attr-defined]
+    try:
+        cert = ssl._ssl._test_decode_cert(der)  # type: ignore[attr-defined]
+    except Exception:
+        # Malformed / undecodable cert bytes must not kill the recon phase.
+        return None
     san = cert.get("subjectAltName", ())
     return {
         "subject": cert.get("subject"),
