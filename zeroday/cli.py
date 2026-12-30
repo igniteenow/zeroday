@@ -54,6 +54,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--no-smuggling", action="store_true", help="Skip raw-socket request-smuggling probes.")
     p.add_argument("--no-race", action="store_true", help="Skip race-condition probes.")
     p.add_argument("--no-browser", action="store_true", help="Skip headless-browser probes (DOM XSS / client-side).")
+    p.add_argument("--fleet", action="store_true", help="XBOW-shaped attack wave: short-lived parallel workers + coordinator + ledger (wave 1).")
     p.add_argument("--waves", type=int, default=2, help="Iterative attack waves (plan->attack->pivot). Default 2.")
     p.add_argument("--focus", metavar="CLASS",
                    help="Deep-target one bug class (injection, xss, access_control, "
@@ -358,6 +359,7 @@ def _main_impl(argv: list[str] | None = None) -> int:
         enable_smuggling=not args.no_smuggling,
         enable_race=not args.no_race,
         enable_browser=not args.no_browser,
+        use_fleet=args.fleet,
         max_waves=args.waves,
         skills_dir=args.skills_dir,
         auto_skill=not args.no_auto_skill,

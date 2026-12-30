@@ -109,8 +109,13 @@ class PentestAgent:
         enable_exploit: bool = True,
         focus: str | None = None,
         auth_creds: str | None = None,
+        use_fleet: bool = False,
     ) -> None:
         self.target = target
+        self.rate_limit = rate_limit
+        self.timeout = timeout
+        self.verify_tls = verify_tls
+        self.use_fleet = use_fleet
         self.client = HttpClient(target, rate_limit=rate_limit, timeout=timeout, verify_tls=verify_tls)
         self.raw = RawHTTP(target, timeout=timeout, verify_tls=verify_tls)
         self.max_depth = max_depth
@@ -419,8 +424,57 @@ class PentestAgent:
 
     def attack_phase(self, plan) -> None:
         """Execute the attack plan (wave 1)."""
+        if getattr(self, "use_fleet", False):
+            self._phase("attack", "Attack: fleet wave (short-lived workers + coordinator)")
+            self._run_fleet_wave()
+            return
         self._phase("attack", "Attack: wave 1 (evidence-driven modules)")
         self._run_attack_plan(plan)
+
+    def _run_fleet_wave(self) -> None:
+        """XBOW-shaped attack wave: one short-lived worker per module, each in
+        an isolated client session, coordinated + ledger-deduped."""
+        from .fleet import run_fleet
+        from .http_client import HttpClient
+
+        def make_ctx(task):
+            # Fresh session per worker — but seeded with the parent's cookie
+            # jar: recon-phase auth must survive into workers, while worker
+            # side effects stay isolated.
+            client = HttpClient(self.target, rate_limit=self.rate_limit,
+                                timeout=self.timeout, verify_tls=self.verify_tls)
+            try:
+                import copy as _copy
+                client.session.cookies.update(_copy.deepcopy(
+                    self.client.session.cookies))
+            except Exception:
+                pass
+            return AttackContext(
+                client=client,
+                surface=self.info.get("surface", []),
+                endpoints=self.info.get("endpoints", []),
+                info=self.info,
+                raw=None,
+                llm=self.llm,
+                target=self.target,
+                config={"enable_race": self.enable_race},
+                browser=self.browser,
+                session=self.session,
+            )
+
+        result = run_fleet(make_ctx,
+                           [s["path"] for s in self.info.get("surface", [])][:12],
+                           max_workers=4)
+        self.findings.extend(result["findings"])
+        # Coverage honesty: the ledger records every module the fleet ran.
+        for name, count in result.get("module_runs", {}).items():
+            rec = self._module_ledger.setdefault(name, {"runs": 0, "findings": 0})
+            rec["runs"] += count
+        print(f"    [fleet] {result['tasks_run']} task(s), "
+              f"{len(result['findings'])} finding(s), "
+              f"{len(result['worker_errors'])} worker error(s)")
+        for name, err in result["worker_errors"][:5]:
+            print(f"    [fleet] worker {name}: {err[:100]}")
 
     def pivot_phase(self) -> None:
         """Run one pivot wave: findings become targeted follow-ups."""
