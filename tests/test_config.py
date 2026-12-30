@@ -27,6 +27,20 @@ def test_first_run_detected_only_without_config(cfg_env):
     assert config.is_first_run() is False
 
 
+def test_stale_config_version_triggers_setup(cfg_env):
+    """A config written by the old wizard (no API-key prompt) must re-run setup."""
+    config.save_config(config.load_config())  # fresh file → current version
+    assert config.needs_setup() is False
+    # Simulate the pre-key-prompt wizard's config (version 1).
+    config.CONFIG_PATH.write_text(
+        json.dumps({"version": 1, "agent_name": "old", "provider": "kimi"}),
+        encoding="utf-8")
+    assert config.needs_setup() is True
+    # Corrupt config must also rerun setup, never strand the user.
+    config.CONFIG_PATH.write_text("{corrupt", encoding="utf-8")
+    assert config.needs_setup() is True
+
+
 def test_load_config_defaults_on_missing_and_corrupt(cfg_env):
     cfg = config.load_config()
     assert cfg["agent_name"] == "zeroday"

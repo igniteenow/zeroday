@@ -50,6 +50,32 @@ def test_target_regex_stops_at_backticks_and_quotes():
     assert m.group(0) == "https://example.com"
 
 
+def test_deck_greets_and_chats_without_brain(monkeypatch):
+    """The deck greets conversationally and chats back; it never bounces
+    plain conversation to a 'give me a target' demand."""
+    from textual.widgets import RichLog
+
+    from zeroday.tui import Deck
+
+    monkeypatch.setattr(Deck, "_llm", lambda self: None)  # no brain configured
+
+    async def go():
+        app = Deck()
+        async with app.run_test() as pilot:
+            await pilot.pause()
+            log = app.query_one("#chatlog", RichLog)
+            rendered = "\n".join(getattr(l, "text", str(l)) for l in log.lines)
+            assert "How can I help you" in rendered
+            inp = app.query_one("#composer")
+            inp.value = "how are you"
+            await pilot.press("enter")
+            await pilot.pause()
+            rendered = "\n".join(getattr(l, "text", str(l)) for l in log.lines)
+            assert "I'm listening" in rendered
+            assert "give me a target" not in rendered
+    _run(go())
+
+
 def test_deck_boots_and_help():
     from textual.widgets import RichLog
 

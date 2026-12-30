@@ -301,12 +301,17 @@ def _main_impl(argv: list[str] | None = None) -> int:
 
     args = build_parser().parse_args(argv)
 
-    # Identity: first run configures the agent once (name, persona, brain);
-    # every later run just loads it. Non-interactive callers get defaults.
-    from .config import (apply_llm_config, is_first_run, load_config,
-                         run_first_run_wizard)
-    cfg = run_first_run_wizard() if is_first_run() else load_config()
+    # Identity: first run — or an older config that predates the current
+    # wizard — configures the agent (name, persona, brain, API key); every
+    # later run just loads it. Non-interactive callers get defaults.
+    from .config import (apply_llm_config, load_config, needs_setup,
+                         provider_key_env, run_first_run_wizard)
+    cfg = run_first_run_wizard() if needs_setup() else load_config()
     apply_llm_config(cfg)
+    if cfg.get("provider") and not cfg.get("api_key"):
+        if not any(os.environ.get(n) for n in provider_key_env(cfg["provider"])):
+            print(f"[*] brain '{cfg['provider']}' has no API key — running "
+                  "deterministic; add one with `zeroday setup`")
 
     # Skills: build the library early so `--list-skills` and `--skill` work.
     from .skills import SkillLibrary

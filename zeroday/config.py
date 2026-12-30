@@ -37,7 +37,7 @@ CONFIG_DIR = Path.home() / ".zeroday"
 CONFIG_PATH = CONFIG_DIR / "config.json"
 SOUL_PATH = CONFIG_DIR / "SOUL.md"
 
-CONFIG_VERSION = 1
+CONFIG_VERSION = 2
 
 _PROVIDERS = ("", "openai", "deepseek", "openrouter", "ollama",
               "kimi", "anthropic", "custom")
@@ -135,6 +135,27 @@ def save_config(cfg: dict) -> None:
 
 def is_first_run() -> bool:
     return not CONFIG_PATH.exists()
+
+
+def needs_setup() -> bool:
+    """True when setup should run: first run, or a config written by an older
+    wizard (``version`` older than CONFIG_VERSION — e.g. one that never asked
+    for an API key). Existing installs get the upgraded wizard once, prefilled,
+    instead of silently loading a keyless config forever.
+    """
+    if is_first_run():
+        return True
+    try:
+        data = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+        return not isinstance(data, dict) or int(data.get("version") or 0) < CONFIG_VERSION
+    except Exception:
+        return True  # unreadable/corrupt config: rerun setup, never strand the user
+
+
+def provider_key_env(provider: str) -> tuple[str, ...]:
+    """Env var names a provider's key can come from (canonical + generic)."""
+    primary = _PROVIDER_KEY_ENV.get(provider or "")
+    return tuple(n for n in (primary, "PENTEST_LLM_API_KEY") if n)
 
 
 def _ask(prompt: str, default: str = "") -> str:

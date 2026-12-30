@@ -114,6 +114,7 @@ class Deck(App):
         self.hunts_done = 0
         self._scheduler = Scheduler(on_event=self._sched_event)
         self._sched_thread: threading.Thread | None = None
+        self._chat_llm = None  # built lazily from the env the CLI bridged
 
     # ------------------------------------------------------------ layout
 
@@ -135,8 +136,9 @@ class Deck(App):
         table.cursor_type = "row"
         table.show_header = True
         self._say("[#4a5a4a]zeroday · autonomous offensive security[/]")
-        self._say("give me a target — [bold]hunt http://host[/] — or put it on "
-                  "the clock: [bold]/schedule <url> every 2h[/]")
+        self._say("[#b8c4b8]How can I help you?[/] [#4a5a4a]talk to me — and "
+                  "when you're ready: [bold]hunt http://host[/] · "
+                  "[bold]/schedule <url> every 2h[/] · /help[/]")
         self._sched_thread = threading.Thread(target=self._scheduler.serve_forever,
                                               daemon=True)
         self._sched_thread.start()
@@ -234,7 +236,46 @@ class Deck(App):
         if target:
             self._start_hunt(target)
             return
-        self._say("[#4a5a4a]give me a target — hunt http://host — or /help[/]")
+        self._chat(text)
+
+    # ------------------------------------------------------------ chat
+
+    def _llm(self):
+        """The deck's chat brain, built lazily from the env the CLI bridged
+        (apply_llm_config runs before the deck starts). Disabled LLM → None-ish
+        deterministic path; never raises."""
+        if self._chat_llm is None:
+            from .llm import LLM, configured_router
+            llm = LLM()
+            router = configured_router(llm)
+            self._chat_llm = router if len(router.engines) > 1 else llm
+        return self._chat_llm
+
+    def _chat(self, text: str) -> None:
+        try:
+            llm = self._llm()
+        except Exception:
+            llm = None
+        if llm is not None and getattr(llm, "enabled", False):
+            self._say("[#4a5a4a]…[/]")
+            self._chat_reply(text, llm)
+        else:
+            self._say(
+                "[#b8c4b8]I'm listening.[/] [#4a5a4a]No model key is configured, "
+                "so I'm in deterministic mode — say [bold]hunt http://host[/] to "
+                "start an engagement, run [bold]zeroday setup[/] to give me a "
+                "brain, or /help for commands.[/]")
+
+    @work(thread=True)
+    def _chat_reply(self, text: str, llm) -> None:
+        reply = llm.complete(
+            "You are zeroday, an autonomous pentest agent's operations deck. "
+            "Reply briefly and plainly. If the user names a target or asks to "
+            "hunt, scan, or attack, tell them to say: hunt <url>.",
+            text, temperature=0.3, max_tokens=300)
+        self.call_from_thread(
+            self._say,
+            f"[#b8c4b8]{reply or '(no reply — brain unreachable; deterministic mode still hunts fine)'}[/]")
 
     # ------------------------------------------------------------ hunting
 
