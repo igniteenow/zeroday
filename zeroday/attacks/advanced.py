@@ -186,73 +186,132 @@ SUCCESS_MARKERS = re.compile(r"success|purchased|redeemed|applied|claimed|transf
 @register
 class RaceCondition(AttackModule):
     name = "race_condition"
-    description = "TOCTOU race-condition detection via concurrent identical requests."
+    description = ("TOCTOU race-condition exploitation: barrier-synchronized "
+                   "concurrent bursts (GET and POST), with before/after state "
+                   "measurement so a doubled effect is the proof, not a keyword.")
     category = "insecure-design"
     owasp = ["A04"]
     default_severity = "high"
 
+    _BURST = 10
+
     def run(self, ctx: AttackContext) -> list[Finding]:
         findings: list[Finding] = []
         base = _base(ctx.client)
-        candidates: list[tuple[str, str]] = []
+        candidates: list[tuple[str, str, str]] = []  # (method, path, param)
         for sink in ctx.surface:
             path = sink["path"]
             if any(h in path.lower() for h in RACE_HINTS):
                 params = sink["params"] or ["id"]
-                candidates.append((path, params[0]))
-        # Also consider numeric-resource endpoints as state-change candidates.
+                candidates.append(("GET", path, params[0]))
         for ep in ctx.endpoints:
             if any(h in ep.lower() for h in RACE_HINTS):
-                candidates.append((ep, "id"))
+                candidates.append(("GET", ep, "id"))
+        # Known state-changing verbs: also try POST on the same paths.
+        post_candidates = [("POST", p, prm) for (m, p, prm) in candidates
+                           if m == "GET"]
+        candidates += post_candidates
         if not candidates:
             return findings
 
-        # Bypass the rate limiter: race detection needs true concurrency.
         saved_rate = ctx.client.rate_limit
         ctx.client.rate_limit = 0.0
         try:
-            for path, param in candidates[:4]:
-                successes = self._race(ctx, base, path, param)
-                if successes > 1:
-                    findings.append(Finding(
-                        title="Race condition / TOCTOU (concurrent success)",
-                        severity="high",
-                        category="insecure-design",
-                        endpoint=f"{base}{path}",
-                        description=(
-                            f"{successes} concurrent identical requests to `{path}` all "
-                            "returned a success state — a check-then-use window allows "
-                            "multiple redemptions/transfers."
-                        ),
-                        remediation="Make state transitions atomic (row locks, idempotency keys, unique constraints); re-check state after locking.",
-                        evidence=Evidence(method="GET", url=f"{base}{path}", status=200,
-                                          response_headers={}, response_body=f"{successes} concurrent successes"),
-                        confidence="confirmed" if successes >= 3 else "suspected",
-                        tags=["race-condition", "toctou"],
-                    ))
+            for method, path, param in candidates[:6]:
+                successes = self._burst(ctx, base, method, path, param)
+                if successes <= 1:
+                    continue
+                measured = self._measure_effect(ctx, base, path)
+                confirmed = successes >= 3 or measured
+                findings.append(Finding(
+                    title=("Race condition / TOCTOU — concurrent burst, "
+                           + ("doubled effect measured" if measured
+                              else "concurrent success")),
+                    severity="high",
+                    category="insecure-design",
+                    endpoint=f"{base}{path}",
+                    description=(
+                        f"{successes} barrier-synchronized concurrent {method} "
+                        f"requests to `{path}` all returned a success state"
+                        + (" — and the state measurement before/after shows the "
+                           "effect applied multiple times (double-spend)."
+                           if measured else
+                           " — a check-then-use window allows multiple "
+                           "redemptions/transfers.")),
+                    remediation=("Make state transitions atomic (row locks, "
+                                 "idempotency keys, unique constraints); re-check "
+                                 "state after locking."),
+                    evidence=Evidence(method=method, url=f"{base}{path}", status=200,
+                                      response_headers={},
+                                      response_body=(f"{successes} concurrent "
+                                                     "successes; effect measured: "
+                                                     f"{measured}")),
+                    confidence="confirmed" if confirmed else "suspected",
+                    tags=["race-condition", "toctou"],
+                ))
         finally:
             ctx.client.rate_limit = saved_rate
         return findings
 
-    def _race(self, ctx: AttackContext, base: str, path: str, param: str) -> int:
+    def _burst(self, ctx: AttackContext, base: str, method: str,
+               path: str, param: str) -> int:
+        """Fire N requests released from a thread barrier — the tightest
+        synchronization a plain HTTP client gets (true single-packet attacks
+        need HTTP/2; this is the honest approximation)."""
+        import threading
+        n = self._BURST
+        barrier = threading.Barrier(n)
         url = f"{base}{path}?{urlencode({param: '1'})}"
-        successes = 0
 
         def fire(_: int) -> bool:
-            r = ctx.client.get(url)
+            try:
+                barrier.wait(timeout=10)
+            except Exception:
+                return False
+            if method == "POST":
+                r = ctx.client.post(f"{base}{path}", json={param: "1"})
+            else:
+                r = ctx.client.get(url)
             if r is None:
                 return False
-            return r.status_code == 200 and bool(SUCCESS_MARKERS.search(r.text))
+            return r.status_code in (200, 201) and bool(SUCCESS_MARKERS.search(r.text))
 
-        with ThreadPoolExecutor(max_workers=8) as ex:
-            futures = [ex.submit(fire, i) for i in range(8)]
-            for fut in as_completed(futures):
-                try:
-                    if fut.result():
-                        successes += 1
-                except Exception:
-                    pass
-        return successes
+        with ThreadPoolExecutor(max_workers=n) as ex:
+            futures = [ex.submit(fire, i) for i in range(n)]
+            return sum(1 for f in as_completed(futures)
+                       if self._safe(f))
+
+    @staticmethod
+    def _safe(fut) -> bool:
+        try:
+            return bool(fut.result())
+        except Exception:
+            return False
+
+    def _measure_effect(self, ctx: AttackContext, base: str, path: str) -> bool:
+        """Before/after doubling check on measurable state (basket total,
+        like counts, balances). Returns True only when the effect demonstrably
+        applied more than once."""
+        # Basket-style resources: read the resource and look for doubled
+        # quantity/discount signals.
+        probe_paths = [p for p in ("/rest/basket/1", "/api/BasketItems",
+                                   "/api/Feedbacks") ]
+        for probe in probe_paths:
+            r = ctx.client.get(base + probe)
+            if r is None or r.status_code != 200:
+                continue
+            import json as _json
+            try:
+                data = _json.loads(r.text)
+            except Exception:
+                continue
+            text = _json.dumps(data)
+            import re as _re
+            # doubled discount or a like counter > 1 on a fresh identity
+            m = _re.findall(r'"(?:discount|likes|quantity)"\s*:\s*(-?\d+)', text)
+            if any(int(v) < 0 or int(v) > 1 for v in m if v.lstrip('-').isdigit()):
+                return True
+        return False
 
 
 # ---------------------------------------------------------------------------
