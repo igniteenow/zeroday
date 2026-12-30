@@ -25,7 +25,7 @@ from textual import work
 from textual.app import App, ComposeResult
 from textual.binding import Binding
 from textual.containers import Horizontal, Vertical
-from textual.widgets import DataTable, Footer, Input, RichLog, Static
+from textual.widgets import DataTable, Input, RichLog, Static
 
 from .scheduler import Scheduler, add_job, load_jobs
 
@@ -33,10 +33,10 @@ _TARGET_RE = re.compile(r"https?://[^\s'\"]+", re.IGNORECASE)
 
 THEME_CSS = """
 Screen { background: #0a0f0a; }
-#banner { height: 3; background: #0d1a0d; color: #33ff66;
-          border-bottom: heavy #1f4d1f; padding: 0 1; }
+#banner { height: 5; background: #0d1a0d; color: #33ff66;
+          border-bottom: heavy #1f4d1f; padding: 0 2; content-align: left middle; }
 #chat { border: round #1f4d1f; }
-#findings { border: round #4d3a1f; }
+#findings { border: round #4d3a1f; width: 52; }
 #composer { border: round #1f4d1f; }
 #statusline { height: 1; background: #0d1a0d; color: #66ff99; }
 """
@@ -73,16 +73,22 @@ class Deck(App):
                 yield RichLog(id="chatlog", markup=True, wrap=True)
             with Vertical(id="findings"):
                 yield DataTable(id="finding-table")
-        yield Input(placeholder="talk to zeroday — try: hunt http://target  ·  /help",
+        yield Input(placeholder="hunt http://target · /schedule <url> every 2h · /help",
                     id="composer")
         yield Static(id="statusline")
-        yield Footer()
 
     def on_mount(self) -> None:
         self._paint_banner()
+        chat = self.query_one("#chat")
+        chat.border_title = "OPERATIONS LOG"
+        findings = self.query_one("#findings")
+        findings.border_title = "EVIDENCE"
+        comp = self.query_one("#composer")
+        comp.border_title = "COMMAND"
         table = self.query_one("#finding-table", DataTable)
         table.add_columns("sev", "finding", "endpoint")
         table.cursor_type = "row"
+        table.zebra_stripes = True
         self._say("zeroday online. Give me a target — `hunt http://host` — or "
                   "`/schedule <url> every 2h` for 24/7 watch. `/help` for the rest.")
         self._set_status()
@@ -94,16 +100,20 @@ class Deck(App):
     # ------------------------------------------------------------ chrome
 
     def _paint_banner(self) -> None:
-        tgt = self.target or "—"
+        tgt = self.target or "no target"
         self.query_one("#banner", Static).update(
-            f"[bold #33ff66]Z E R O D A Y[/] [#66ff99]▸ operations deck[/]   "
-            f"target [#ffcc66]{tgt}[/] · hunts {self.hunts_done} · "
-            f"jobs {len(load_jobs())}")
+            "[bold #33ff66]███████╗ ███████╗ ██████╗   ██████╗  ██████╗  █████╗  ██╗   ██╗[/]\n"
+            "[bold #33ff66]╚══███╔╝ ██╔════╝ ██╔══██╗ ██╔═══██╗ ██╔══██╗██╔══██╗ ╚██╗ ██╔╝[/]\n"
+            "[bold #33ff66]  ███╔╝  █████╗   ██████╔╝ ██║   ██║ ██║  ██║███████║  ╚████╔╝ [/]\n"
+            "[#1f8f4d] ███╔╝   ██╔══╝   ██╔══██╗ ██║   ██║ ██║  ██║██╔══██║   ╚██╔╝  [/]\n"
+            f"[#1f8f4d]███████╗ ███████╗ ██║  ██║ ╚██████╔╝ ██████╔╝██║  ██║    ██║[/]   "
+            f"[#66ff99]target[/] [#ffcc66]{tgt}[/]  [#66ff99]hunts[/] {self.hunts_done}  "
+            f"[#66ff99]jobs[/] {len(load_jobs())}")
 
     def _set_status(self, extra: str = "") -> None:
         clock = time.strftime("%H:%M:%S")
         self.query_one("#statusline", Static).update(
-            f" {self.state} · {clock} · {extra}")
+            f" ● {self.state} · {clock} · ^Q quit · ^L clear {extra}")
 
     def _tick(self) -> None:
         self._paint_banner()
