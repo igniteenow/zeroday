@@ -50,7 +50,7 @@ def test_deck_boots_with_hermes_banner_sections_and_status():
             # Status line: — ready | brain | hunts · jobs | clock | keys
             status_text = str(app.query_one("#statusline").render())
             assert "— ready" in status_text
-            assert "hunts 0" in status_text and "^Q quit" in status_text
+            assert "hunts 0" in status_text and "^C quit" in status_text
             # Composer carries the Try-hint.
             from textual.widgets import Input
             assert app.query_one("#composer", Input).placeholder == \
@@ -143,4 +143,48 @@ def test_deck_chat_reports_the_failure_reason_and_redacts_keys(monkeypatch):
             assert "zeroday setup" in text
             assert key not in text        # key material redacted
             assert "sk-…" in text
+    _run(go())
+
+
+def test_ctrl_c_is_the_quit_binding():
+    keys = {b.key: b.action for b in tui.Deck.BINDINGS}
+    assert keys.get("ctrl+c") == "quit"
+    assert "ctrl+q" not in keys
+
+
+def test_ctrl_c_exits_the_deck():
+    from zeroday.tui import Deck
+
+    async def go():
+        app = Deck()
+        async with app.run_test() as pilot:
+            await pilot.pause()
+            await pilot.press("ctrl+c")
+            await pilot.pause()
+            assert not app.is_running
+    _run(go())
+
+
+def test_status_repaints_only_on_change(monkeypatch):
+    """The 5s tick must be invisible — no repaint when nothing changed."""
+    from textual.widgets import Static
+
+    from zeroday.tui import Deck
+
+    monkeypatch.setattr(Deck, "_llm", lambda self: None)
+
+    async def go():
+        app = Deck()
+        async with app.run_test() as pilot:
+            await pilot.pause()
+            updates = []
+            status = app.query_one("#statusline", Static)
+            orig = status.update
+            status.update = lambda content: (updates.append(content), orig(content))[1]
+            app._paint_status()
+            app._paint_status()
+            assert updates == []          # identical status → no repaint
+            app.hunts_done = 3
+            app._paint_status()
+            assert len(updates) == 1      # a real change repaints once
     _run(go())

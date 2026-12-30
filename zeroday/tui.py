@@ -212,7 +212,7 @@ class Deck(App):
     CSS = THEME_CSS
     TITLE = "zeroday"
     BINDINGS = [
-        Binding("ctrl+q", "quit", "quit", show=False),
+        Binding("ctrl+c", "quit", "quit", show=False),
         Binding("ctrl+l", "clear_chat", "clear", show=False),
     ]
 
@@ -224,6 +224,7 @@ class Deck(App):
         self._scheduler = Scheduler(on_event=self._sched_event)
         self._sched_thread: threading.Thread | None = None
         self._chat_llm = None  # built lazily from the env the CLI bridged
+        self._last_status = ""  # repaint the status line only on real change
 
     # ------------------------------------------------------------ layout
 
@@ -274,10 +275,15 @@ class Deck(App):
             state = f"[{STATUS_WARN}]— hunting[/]"
         else:
             state = f"[{STATUS_GOOD}]— ready[/]"
-        self.query_one("#statusline", Static).update(
-            f"{state} [{MUTED}]| {brain} | hunts {self.hunts_done} · "
-            f"jobs {len(load_jobs())} | {time.strftime('%H:%M')} | "
-            f"^Q quit · ^L clear[/]")
+        text = (f"{state} [{MUTED}]| {brain} | hunts {self.hunts_done} · "
+                f"jobs {len(load_jobs())} | {time.strftime('%H:%M')} | "
+                f"^C quit · ^L clear[/]")
+        # The 5s tick must never look like the app is typing on its own:
+        # repaint only when the status content actually changed (state, brain,
+        # counters, or the minute rolling over).
+        if text != self._last_status:
+            self._last_status = text
+            self.query_one("#statusline", Static).update(text)
 
     def _tick(self) -> None:
         self._paint_status()
