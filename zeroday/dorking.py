@@ -100,6 +100,7 @@ def run_github_dorks(domain: str, org: str | None = None, limit: int = 10) -> di
                 ["gh", "search", "code", d["query"], "--limit", str(limit),
                  "--json", "repository,path,url"],
                 capture_output=True, text=True, timeout=GH_TIMEOUT,
+                stdin=subprocess.DEVNULL,
             )
             if p.returncode == 0:
                 hits = json.loads(p.stdout or "[]")
@@ -122,7 +123,8 @@ def _run_googler(dorks: list[dict]) -> dict:
         cmd += ["--json"] if engine == "googler" else ["--json"]
         cmd += ["-n", "5", d["query"]]
         try:
-            p = subprocess.run(cmd, capture_output=True, text=True, timeout=GH_TIMEOUT)
+            p = subprocess.run(cmd, capture_output=True, text=True,
+                               timeout=GH_TIMEOUT, stdin=subprocess.DEVNULL)
             if p.returncode == 0 and p.stdout.strip():
                 results[d["label"]] = [l for l in p.stdout.splitlines() if l.strip()]
         except Exception:

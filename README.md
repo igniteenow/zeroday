@@ -130,12 +130,36 @@ uv venv && uv pip install -e .      # uv
 python -m venv .venv && .venv/bin/pip install -e .   # plain pip (Scripts\ on Windows)
 ```
 
-Verify with `zeroday doctor` — it checks tools, LLM config, and writable
-state directories. Then just run the agent with no arguments:
+Verify with `zeroday doctor` — it checks tools, LLM config, writable state
+directories, and pings each configured brain (1 token per engine;
+`--no-ping` stays offline). Then just run the agent with no arguments:
 
 ```bash
-.venv/bin/zeroday        # .venv\Scripts\zeroday.exe on Windows
+zeroday                  # installed onto your PATH by the installer
+.venv/bin/zeroday        # or straight from the venv (.venv\Scripts\ on Windows)
 ```
+
+### Settings (in-app, Ctrl+S)
+
+Inside the app, **Ctrl+S** (or `/settings`) opens the Settings screen — no
+config-file editing:
+
+| Provider | Model ID | Key needed | Notes |
+|---|---|---|---|
+| DeepSeek | `deepseek-chat` (or `deepseek-reasoner`) | yes | OpenAI-compatible, `https://api.deepseek.com/v1` |
+| Kimi K3 (Moonshot AI) | `kimi-k3` | yes | `https://api.moonshot.ai/v1`; K3 needs a topped-up account |
+| Claude (Anthropic) | `claude-sonnet-4-5` | yes | native `/v1/messages` protocol |
+| OpenAI | `gpt-4o-mini` | yes | |
+| Ollama (local) | `llama3.1` | no | start `ollama serve` first |
+| Local / OpenAI-compatible | yours | maybe | LM Studio: `http://localhost:1234/v1` |
+
+Each provider keeps its own saved profile. **Test Connection** sends one
+minimal text-only request against the proposed settings without changing
+the active profile; **Save & Activate** applies on the next message.
+Keys are stored in the OS credential store (Windows Credential Manager,
+macOS Keychain, Linux Secret Service) when available — otherwise they are
+session-only environment variables. They are never written to config
+files, logs, or shown on screen.
 
 Cross-platform notes: on Windows the venv interpreter is
 `.venv\Scripts\python.exe` (`.venv/bin/python` on macOS/Linux), but the

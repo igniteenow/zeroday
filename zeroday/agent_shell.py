@@ -95,6 +95,24 @@ SYSTEM_PROMPT = (
 )
 
 
+_PROMPT_RE = re.compile(
+    r"(\[sudo\]\s*password[^\n]*|sudo:\s*password[^\n]*|^password:\s*$)",
+    re.IGNORECASE | re.MULTILINE)
+
+
+def _scrub_prompts(text: str) -> str:
+    """Replace OS password prompts in captured subprocess output.
+
+    Children run with stdin=DEVNULL, so a sudo prompt can never be answered —
+    showing '[sudo] password for kali:' in the UI would be a lie about a step
+    that is actually stuck/failed. Show the honest reason instead.
+    """
+    return _PROMPT_RE.sub(
+        "[interactive password prompt intercepted — zeroday runs as a "
+        "standard user and never collects OS passwords; step skipped]",
+        text)
+
+
 def _looks_like_refusal(text: str) -> bool:
     """True when the assistant text signals refusal rather than a real answer.
 
@@ -729,12 +747,13 @@ class ToolExecutor:
         self.agent.info.setdefault("created_tools", []).append(script_path)
         argv = [sys.executable, script_path] + [str(a) for a in (args.get("args") or [])]
         try:
-            p = subprocess.run(argv, capture_output=True, text=True, timeout=120)
+            p = subprocess.run(argv, capture_output=True, text=True, timeout=120,
+                               stdin=subprocess.DEVNULL)
             return {
                 "tool": script_path,
                 "exit": p.returncode,
-                "stdout": (p.stdout or "")[-8000:],
-                "stderr": (p.stderr or "")[-2000:],
+                "stdout": _scrub_prompts((p.stdout or "")[-8000:]),
+                "stderr": _scrub_prompts((p.stderr or "")[-2000:]),
             }
         except subprocess.TimeoutExpired:
             return {"tool": script_path, "exit": -1, "error": "timed out after 120s"}
@@ -1039,11 +1058,12 @@ class ToolExecutor:
                 text=True,
                 timeout=timeout,
                 cwd=cwd,
+                stdin=subprocess.DEVNULL,
             )
             return {
                 "exit": p.returncode,
-                "stdout": (p.stdout or "")[-8000:],
-                "stderr": (p.stderr or "")[-2000:],
+                "stdout": _scrub_prompts((p.stdout or "")[-8000:]),
+                "stderr": _scrub_prompts((p.stderr or "")[-2000:]),
             }
         except subprocess.TimeoutExpired:
             return {"exit": -1, "error": f"timed out after {timeout}s"}

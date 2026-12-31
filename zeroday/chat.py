@@ -54,22 +54,40 @@ _SYSTEM = (
 )
 
 
-def _actionable(err: str | None) -> str:
-    """Map a raw failure to a short, actionable, credential-free message."""
+def _actionable(err: str | None, provider: str = "", model: str = "") -> str:
+    """Map a raw failure to a short, actionable, credential-free message.
+
+    Distinguishes: missing/rejected credentials, wrong route (404), an
+    unavailable model, an unreachable local server, rate limits, timeouts,
+    and mid-stream disconnects. Always names the next action.
+    """
     e = _KEY_RE.sub("sk-…", str(err or "no response"))
     low = e.lower()
-    if "401" in e or "unauthorized" in low or "authentication" in low:
-        return ("the provider rejected the API key (401 Unauthorized). Check "
-                "the DeepSeek API key and provider settings — run "
-                "`zeroday setup` or edit ~/.zeroday/config.json.")
-    if "404" in e:
-        return ("endpoint or model not found (404). Check the base URL "
-                "(https://api.deepseek.com) and model (deepseek-chat) — "
-                "run `zeroday setup`.")
+    name = f"{provider} · {model}".strip(" ·") or "the provider"
+    if "401" in e or "403" in e or "unauthorized" in low or "authentication" in low:
+        return (f"the provider rejected the API key (401 Unauthorized). "
+                f"Check the key for {name} — ^S opens Settings (Test "
+                f"Connection verifies it), or run `zeroday setup`.")
+    if "400" in e and "model" in low:
+        return (f"the model is unavailable to this account (400) — {name}. "
+                f"Pick a supported model ID in Settings (^S); your selection "
+                f"is preserved.")
+    if "404" in e or ("not found" in low and "model" in low):
+        return (f"wrong route or unknown model (404) for {name}. Check the "
+                f"base URL and model ID in Settings (^S) — Advanced shows the "
+                f"documented defaults.")
+    if "429" in e or "rate limit" in low:
+        return (f"rate limited (429) by {name} — wait a moment and send "
+                f"again. Your message is preserved.")
     if "timed out" in low or "timeout" in low:
-        return "the request timed out — check the network and try again."
-    if "connection" in low or "resolve" in low or "unreachable" in low:
-        return "can't reach the provider — check the network and base URL."
+        return (f"the request to {name} timed out — check the network and "
+                f"retry.")
+    if "connection refused" in low or "failed to establish" in low \
+            or "max retries" in low or "name or service" in low \
+            or "connection" in low:
+        return (f"can't reach {name} — check the network/base URL. For a "
+                f"local server: start it first (`ollama serve`, or LM "
+                f"Studio's local server).")
     return f"something failed ({e[:100]}). Try again, or run `zeroday doctor`."
 
 

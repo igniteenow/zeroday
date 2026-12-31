@@ -82,11 +82,31 @@ async def shot_failure():
             app.export_screenshot())
 
 
+async def shot_settings():
+    app = Deck()
+    async with app.run_test(size=(120, 34)) as pilot:
+        await pump(pilot, 0.3)
+        app.action_settings()
+        await pump(pilot, 0.5)
+        # open Advanced so the protocol/base URL row is visible
+        try:
+            adv = app.screen.query_one("#advanced")
+            adv.collapsed = False
+            await pump(pilot, 0.3)
+            app.screen.query_one("#settings-panel").scroll_end(animate=False)
+            await pump(pilot, 0.3)
+        except Exception:
+            pass
+        open("docs/deck-settings.svg", "w", encoding="utf-8").write(
+            app.export_screenshot())
+
+
 async def main():
     await shot_startup()
     await shot_progress()
     await shot_result()
     await shot_failure()
+    await shot_settings()
 
 
 asyncio.run(main())

@@ -28,6 +28,7 @@ a complete agent on its own. Re-run the wizard any time with ``zeroday setup``.
 from __future__ import annotations
 
 import getpass
+import os
 import json
 import re
 import sys
@@ -112,6 +113,7 @@ def load_config() -> dict:
         "base_url": "",
         "api_key": "",
         "created_at": None,
+        "profiles": {},          # per-provider saved settings (never secrets)
     }
     try:
         data = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
@@ -328,7 +330,9 @@ def apply_llm_config(cfg: dict) -> None:
     """Bridge the wizard's provider settings into the env the LLM layer reads.
 
     Uses ``os.environ.setdefault`` — explicit environment always wins over the
-    config file, and CLI flags win over both (handled by the caller).
+    config file, and CLI flags win over both (handled by the caller). The key
+    resolves through the OS credential store first (see load_secret); legacy
+    plaintext keys still work and are migrated when a keyring is available.
     """
     import os
     provider = cfg.get("provider") or ""
@@ -338,7 +342,7 @@ def apply_llm_config(cfg: dict) -> None:
         os.environ.setdefault("PENTEST_LLM_MODEL", cfg["model"])
     if cfg.get("base_url"):
         os.environ.setdefault("PENTEST_LLM_BASE_URL", cfg["base_url"])
-    key = cfg.get("api_key") or ""
+    key = load_secret(provider, cfg)
     if key:
         # Generic var first (accepted by every OpenAI-compatible preset),
         # then the provider's canonical var (covers anthropic, whose preset
@@ -347,3 +351,126 @@ def apply_llm_config(cfg: dict) -> None:
         primary = _PROVIDER_KEY_ENV.get(provider)
         if primary:
             os.environ.setdefault(primary, key)
+    migrate_legacy_secret(cfg)
+
+
+# ---------------------------------------------------------------------------
+# Secret storage — OS credential store first, session-only env as fallback.
+# Ordinary config files, logs and screenshots never carry key material.
+# ---------------------------------------------------------------------------
+
+_SECRET_SERVICE = "zeroday"
+
+
+def keyring_available() -> bool:
+    """True when an OS credential store backend is usable."""
+    return _keyring_ok()
+
+
+def _keyring_ok() -> bool:
+    try:
+        import keyring
+        from keyring.backends.fail import Keyring as FailKeyring
+        backend = keyring.get_keyring()
+        return not isinstance(backend, FailKeyring)
+    except Exception:
+        return False
+
+
+def store_secret(provider: str, key: str) -> str:
+    """Store a provider key. Returns 'keyring' or 'session'.
+
+    Keyring path: OS credential store (Windows Credential Manager, macOS
+    Keychain, Linux Secret Service). Fallback: session-only — the key lives
+    in this process's environment and is never written to disk.
+    """
+    if _keyring_ok():
+        try:
+            import keyring
+            keyring.set_password(_SECRET_SERVICE, f"{provider}-api-key", key)
+            return "keyring"
+        except Exception:
+            pass
+    for name in provider_key_env(provider):
+        os.environ[name] = key
+        break
+    return "session"
+
+
+def load_secret(provider: str, cfg: dict | None = None) -> str:
+    """Resolve a provider's key: OS credential store → provider env → legacy
+    config field (only when the config's active provider matches, so keys
+    stay scoped to their provider)."""
+    import os
+    if provider and _keyring_ok():
+        try:
+            import keyring
+            key = keyring.get_password(_SECRET_SERVICE, f"{provider}-api-key")
+            if key:
+                return key
+        except Exception:
+            pass
+    if provider:
+        for name in provider_key_env(provider):
+            value = os.environ.get(name)
+            if value:
+                return value
+    cfg = cfg if cfg is not None else load_config()
+    if provider and cfg.get("provider") == provider:
+        return str(cfg.get("api_key") or "")
+    return ""
+
+
+def migrate_legacy_secret(cfg: dict) -> None:
+    """Move a legacy plaintext config key into the OS credential store once
+    a keyring is available, and scrub the file. No-op otherwise."""
+    key = str(cfg.get("api_key") or "")
+    provider = cfg.get("provider") or ""
+    if not key or not provider or not _keyring_ok():
+        return
+    if store_secret(provider, key) == "keyring":
+        cfg = dict(cfg)
+        cfg["api_key"] = ""
+        cfg.setdefault("profiles", {}).setdefault(provider, {})["key_ref"] = "keyring"
+        save_config(cfg)
+
+
+def save_profile(provider: str, model: str, base_url: str, key: str = "") -> dict:
+    """Persist a provider profile and make it active. Secrets go to the
+    credential store (or session env); the config file records only
+    provider/model/base_url/key_ref. Returns the saved profile."""
+    key_ref = ""
+    if key:
+        key_ref = store_secret(provider, key)
+    cfg = load_config()
+    profile = {"model": model, "base_url": base_url, "key_ref": key_ref}
+    cfg.setdefault("profiles", {})[provider] = profile
+    cfg["provider"] = provider
+    cfg["model"] = model
+    cfg["base_url"] = base_url
+    if key_ref == "keyring":
+        cfg["api_key"] = ""   # secrets never live in the config file
+    save_config(cfg)
+    return profile
+
+
+def load_profiles() -> dict:
+    """All saved provider profiles (no secrets)."""
+    return dict(load_config().get("profiles") or {})
+
+
+def activate_env(provider: str, model: str, base_url: str, key: str = "") -> None:
+    """Force-set the env the LLM layer reads (unlike apply_llm_config's
+    setdefault, this OVERRIDES — used by Settings after Save & Activate so
+    the next message uses the new profile; in-flight requests hold their own
+    client and are unaffected)."""
+    os.environ["PENTEST_LLM_PROVIDER"] = provider
+    if model:
+        os.environ["PENTEST_LLM_MODEL"] = model
+    if base_url:
+        os.environ["PENTEST_LLM_BASE_URL"] = base_url
+    if key:
+        os.environ["PENTEST_LLM_API_KEY"] = key
+        envs = provider_key_env(provider)
+        if envs:
+            os.environ[envs[0]] = key

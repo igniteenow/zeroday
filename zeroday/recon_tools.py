@@ -65,7 +65,10 @@ def _which(tool: str) -> bool:
 
 def _run(argv: list[str], timeout: int = TIMEOUT) -> tuple[int, str]:
     try:
-        p = subprocess.run(argv, capture_output=True, text=True, timeout=timeout)
+        # stdin=DEVNULL: no child process may ever read the terminal — a
+        # sudo/password prompt must fail instantly, never steal the TTY.
+        p = subprocess.run(argv, capture_output=True, text=True,
+                           timeout=timeout, stdin=subprocess.DEVNULL)
         return p.returncode, (p.stdout or "") + (p.stderr or "")
     except Exception as e:
         return -1, f"error: {e}"

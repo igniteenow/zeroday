@@ -31,6 +31,8 @@ import time
 from urllib.parse import urlsplit
 
 from rich.markdown import Markdown as RichMarkdown
+from rich.markup import escape as _escape_markup
+from rich.style import Style
 from rich.text import Text
 from textual import work
 from textual.app import App, ComposeResult
@@ -132,6 +134,35 @@ def _extract_target(text: str) -> str | None:
     return candidate
 
 
+def _safe_text(markup: str) -> Text:
+    """Parse intentional deck markup into a Text, with a render-safe guard.
+
+    Dynamic data (engine output like ``[pivot] wave 2``, exception text,
+    user paths) can contain bracket sequences that markup parsing turns into
+    spans named after unknown styles — Rich then raises MissingStyle at
+    render and kills the screen. Parse first, then validate every span's
+    style; any unknown style rebuilds the row as plain literal text. The app
+    keeps running; only the fancy styling of that one row is lost.
+    """
+    try:
+        text = Text.from_markup(markup)
+    except Exception:
+        return Text(str(markup))
+    for span in text.spans:
+        try:
+            Style.parse(str(span.style))
+        except Exception:
+            # Literal fallback keeps ALL information (tags shown as text);
+            # call sites escape dynamic data with _esc so this stays rare.
+            return Text(str(markup))
+    return text
+
+
+def _esc(value: object) -> str:
+    """Escape dynamic data before it is interpolated into deck markup."""
+    return _escape_markup(str(value))
+
+
 class _StepReporter:
     """Handler-facing activity reporter: begin() opens a running step,
     end() closes it with a state and a short result."""
@@ -157,6 +188,7 @@ class Deck(App):
     BINDINGS = [
         Binding("ctrl+c", "quit", "quit", show=False),
         Binding("ctrl+l", "clear_chat", "clear", show=False),
+        Binding("ctrl+s", "settings", "settings", show=False),
         Binding("tab", "toggle_activity", "activity", show=False),
     ]
 
@@ -244,8 +276,8 @@ class Deck(App):
 
     def _paint_footer(self) -> None:
         activity = self._current_activity()
-        text = (f"[{MUTED}]Enter send · Ctrl+J newline · Tab activity · "
-                f"^C quit · ^L clear[/]")
+        text = (f"[{MUTED}]Enter send · Ctrl+J newline · ^S settings · "
+                f"Tab activity · ^C quit · ^L clear[/]")
         if activity:
             text += f"  [{ACCENT}]{activity}[/]"
         if text != self._last_footer:
@@ -296,7 +328,10 @@ class Deck(App):
                 return None
             for child in tree.root.children:
                 child.collapse()
-            node = tree.root.add(title, data={"_turn": True, "anchor": anchor},
+            # Text(): tree string labels are parsed as markup by Textual —
+            # user text ("items[0]") must stay literal.
+            node = tree.root.add(Text(title), data={"_turn": True,
+                                                    "anchor": anchor},
                                  expand=True)
             return node
         if threading.current_thread() is threading.main_thread():
@@ -310,8 +345,9 @@ class Deck(App):
         def impl():
             anchor = (parent.data or {}).get("anchor")
             node = parent.add_leaf(
-                name, data={"name": name, "state": "queued", "started": None,
-                            "ended": None, "result": "", "anchor": anchor})
+                Text(name),  # literal — engine/user text is never markup
+                data={"name": name, "state": "queued", "started": None,
+                      "ended": None, "result": "", "anchor": anchor})
             self._render_step(node)
             return node
         if threading.current_thread() is threading.main_thread():
@@ -372,11 +408,15 @@ class Deck(App):
             return None
 
     def _say(self, text: str) -> None:
-        """Muted system row (hunt start/finish, scheduler events, errors)."""
+        """Muted system row (hunt start/finish, scheduler events, errors).
+
+        Render-safe: unknown markup in dynamic content degrades the row to
+        plain text instead of crashing the screen (see _safe_text).
+        """
         t = self._transcript()
         if t is None:
             return
-        t.mount(Static(Text.from_markup(text), classes="sys-row"))
+        t.mount(Static(_safe_text(text), classes="sys-row"))
         t.scroll_end(animate=False)
 
     def _add_turn(self, role: str, text: str = "") -> Static | None:
@@ -442,9 +482,9 @@ class Deck(App):
         for f in findings:
             sev = getattr(f, "severity", "info")
             color = SEV.get(sev, MUTED)
-            self._say(f"  [{color}]●[/] [{color}]{sev}[/] "
-                      f"[{TEXT}]{getattr(f, 'title', '?')}[/] "
-                      f"[{MUTED}]{getattr(f, 'endpoint', '')}[/]")
+            self._say(f"  [{color}]●[/] [{color}]{_esc(sev)}[/] "
+                      f"[{TEXT}]{_esc(getattr(f, 'title', '?'))}[/] "
+                      f"[{MUTED}]{_esc(getattr(f, 'endpoint', ''))}[/]")
 
     # ------------------------------------------------------------ input
 
@@ -476,7 +516,7 @@ class Deck(App):
         if low in ("/status", "status"):
             jobs = load_jobs()
             self._say(f"[{STATUS_GOOD}]— {self.state}[/] [{MUTED}]| target "
-                      f"{self.target or '—'} | hunts {self.hunts_done} · "
+                      f"{_esc(self.target or '—')} | hunts {self.hunts_done} · "
                       f"jobs {len(jobs)}[/]")
             return
         if low == "/jobs":
@@ -484,9 +524,9 @@ class Deck(App):
             if not jobs:
                 self._say(f"[{MUTED}]nothing scheduled.[/]")
             for j in jobs:
-                self._say(f"  [{TEXT}]{j['target']}[/] [{MUTED}]· every "
+                self._say(f"  [{TEXT}]{_esc(j['target'])}[/] [{MUTED}]· every "
                           f"{j['every_seconds'] // 60}m · last: "
-                          f"{j.get('last_status', 'never')}[/]")
+                          f"{_esc(j.get('last_status', 'never'))}[/]")
             return
         m = re.match(r"/schedule\s+(\S+)\s+(every\s+\S+.*)", low)
         if m:
@@ -494,7 +534,7 @@ class Deck(App):
             if job is None:
                 self._say(f"[{SEV['high']}]bad interval — try 'every 30m'[/]")
             else:
-                self._say(f"[{STATUS_GOOD}]scheduled[/] [{TEXT}]{job['target']}[/] "
+                self._say(f"[{STATUS_GOOD}]scheduled[/] [{TEXT}]{_esc(job['target'])}[/] "
                           f"[{MUTED}]· every {job['every_seconds'] // 60}m[/]")
             return
         if low == "/demo":
@@ -502,6 +542,9 @@ class Deck(App):
             return
         if low == "/demo-fail":
             self._run_demo(fail=True)
+            return
+        if low in ("/settings", "settings"):
+            self.action_settings()
             return
         target = _extract_target(text)
         if target:
@@ -634,7 +677,18 @@ class Deck(App):
                 parts.append(delta)
                 self.call_from_thread(self._update_turn, body, "".join(parts))
             final = "".join(parts).strip()
-            if final:
+            stream_error = getattr(brain, "last_error", None)
+            if final and stream_error:
+                # Stream disconnected after returning text: keep the partial
+                # reply, label it honestly, mark the step failed.
+                final += ("\n\n⚠ *incomplete — the stream disconnected "
+                          "partway; your message is preserved, send again to "
+                          "retry*")
+                self._a_set(recv_step, "failed", "stream disconnected")
+                skipped = self._a_step(turn, "Reply complete")
+                self._a_set(skipped, "skipped", "stream incomplete")
+                self.call_from_thread(self._update_turn, body, final)
+            elif final:
                 if recv_step is not None:
                     self._a_set(recv_step, "completed", f"{len(final)} chars")
                 done = self._a_step(turn, "Reply complete")
@@ -712,7 +766,7 @@ class Deck(App):
         self.target = target
         self.state = "hunting"
         self._paint_header()
-        self._say(f"[{MUTED}]▸ hunt ·[/] [{TEXT}]{target}[/]")
+        self._say(f"[{MUTED}]▸ hunt ·[/] [{TEXT}]{_esc(target)}[/]")
         turn = self._a_begin(f"Hunt {target}", anchor=None)
         self._busy = True
         self._run_hunt(target, turn)
@@ -775,7 +829,7 @@ class Deck(App):
             if progress:
                 self.call_from_thread(
                     self._say,
-                    "\n".join(f"[{MUTED}]{ln}[/]" for ln in progress[-12:]))
+                    "\n".join(f"[{MUTED}]{_esc(ln)}[/]" for ln in progress[-12:]))
             self.call_from_thread(self.add_finding_rows, findings)
             self.call_from_thread(
                 self._say,
@@ -788,7 +842,7 @@ class Deck(App):
             self.call_from_thread(
                 self._say,
                 f"[{STATUS_CRIT}]✖ hunt failed[/] "
-                f"[{MUTED}]{type(e).__name__}: {e}[/]")
+                f"[{MUTED}]{_esc(type(e).__name__ + ': ' + str(e))}[/]")
         finally:
             self.hunts_done += 1
             self.state = "idle"
@@ -797,7 +851,32 @@ class Deck(App):
     # ------------------------------------------------------------ scheduler
 
     def _sched_event(self, msg: str) -> None:
-        self.call_from_thread(self._say, f"[{ACCENT}]⏰[/] [{MUTED}]{msg}[/]")
+        self.call_from_thread(self._say,
+                              f"[{ACCENT}]⏰[/] [{MUTED}]{_esc(msg)}[/]")
+
+    # ------------------------------------------------------------ settings
+
+    def action_settings(self) -> None:
+        try:
+            from .settings import SettingsScreen
+        except Exception as e:
+            self._say(f"[{STATUS_CRIT}]settings unavailable: {e}[/]")
+            return
+        self.push_screen(SettingsScreen(), self._settings_closed)
+
+    def _settings_closed(self, result) -> None:
+        if not result:
+            return
+        # Next message uses the new profile; in-flight work keeps its brain.
+        self._chat_llm = None
+        self._paint_header()
+        where = {"keyring": "OS credential store",
+                 "session": "this session only (no OS keyring)",
+                 "keyless": "keyless local server"}.get(
+                     result.get("key_ref"), "saved")
+        self._say(f"[{STATUS_GOOD}]✓ settings saved[/] "
+                  f"[{MUTED}]— {_esc(result.get('provider', ''))} · "
+                  f"{_esc(result.get('model', ''))} active · key: {where}[/]")
 
 
 def _short_reason(brain) -> str:
@@ -809,4 +888,13 @@ def _short_reason(brain) -> str:
 
 
 def main() -> None:  # pragma: no cover - entry point
-    Deck().run()
+    try:
+        Deck().run()
+    finally:
+        # Belt and braces: if the driver ever dies hard, restore terminal
+        # modes so the shell doesn't keep emitting SGR mouse reports
+        # ([<35;46;51M …) or hide the cursor after we exit.
+        import sys as _sys
+        _sys.stdout.write("\x1b[?1006l\x1b[?1003l\x1b[?1002l\x1b[?1000l"
+                          "\x1b[?25h")
+        _sys.stdout.flush()
