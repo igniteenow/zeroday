@@ -8,6 +8,9 @@ reports (and always exits 0 — it diagnoses, never fails):
 * external tool availability (recon + adapter tools)
 * optional extras (semgrep, Playwright browser channels, gh CLI)
 * LLM configuration (which env vars are set — never their values)
+* brain health — a live 1-token ping per configured engine (ok / 401 /
+  unreachable with the reason, key material always redacted; ``--no-ping``
+  skips it, and ``run_checks()`` stays network-free unless asked)
 * writable state directories (~/.zeroday for skills/knowledge/reports)
 
 The report is also available as JSON (``--json``) for automation.
@@ -56,8 +59,50 @@ def _check_writable(d: Path) -> dict:
         return {"path": str(d), "writable": False, "error": str(e)}
 
 
-def run_checks() -> dict:
-    """Run every check and return a JSON-serializable report."""
+def _brain_check(timeout: float = 8.0) -> dict:
+    """Ping each configured brain with a 1-token request.
+
+    Never raises, never exposes keys: engine status carries provider, model,
+    and a redacted failure reason only. This is the answer to "is it the
+    agent or the key?" — a 401 here means the provider rejected the key.
+    """
+    import re as _re
+
+    try:
+        from .config import apply_llm_config, load_config
+        from .llm import LLM, configured_router
+        apply_llm_config(load_config())
+        router = configured_router(LLM(timeout=timeout), timeout=timeout)
+    except Exception as e:
+        return {"enabled": False, "error": f"{type(e).__name__}: {e}",
+                "engines": []}
+    engines = []
+    for eng in router.engines:
+        entry = {"provider": getattr(eng, "provider", "?"),
+                 "model": getattr(eng, "model", "?")}
+        if not getattr(eng, "enabled", False):
+            entry["status"] = "disabled — no key"
+            engines.append(entry)
+            continue
+        reply = eng.complete("Reply with the single word: ok", "ping",
+                             temperature=0.0, max_tokens=8)
+        if reply:
+            entry["status"] = "ok"
+        else:
+            reason = getattr(eng, "last_error", None) or "no response"
+            reason = _re.sub(r"(?:sk|pk|ghp|xox[baprs])[-_][A-Za-z0-9_\-]{4,}",
+                             "sk-…", str(reason))[:140]
+            entry["status"] = f"unreachable: {reason}"
+        engines.append(entry)
+    return {"enabled": bool(router.enabled), "engines": engines}
+
+
+def run_checks(ping: bool = False) -> dict:
+    """Run every check and return a JSON-serializable report.
+
+    ``ping=False`` (default) keeps this network-free; the CLI passes True so
+    `zeroday doctor` live-checks the brain unless ``--no-ping`` is given.
+    """
     tools = {
         group: {t: bool(shutil.which(t)) for t in names}
         for group, names in TOOL_GROUPS.items()
@@ -74,7 +119,7 @@ def run_checks() -> dict:
         _check_writable(Path(tempfile.gettempdir())),
     ]
 
-    return {
+    report = {
         "platform": {
             "os": platform.system(),
             "release": platform.release(),
@@ -88,6 +133,9 @@ def run_checks() -> dict:
         "llm": llm,
         "state_dirs": state_dirs,
     }
+    if ping:
+        report["brain"] = _brain_check()
+    return report
 
 
 def format_text(report: dict) -> str:
@@ -114,6 +162,17 @@ def format_text(report: dict) -> str:
     lines.append("LLM configuration (set/unset, values never shown):")
     for var, is_set in report["llm"].items():
         lines.append(f"  {var:<34} {'set' if is_set else '—'}")
+    brain = report.get("brain")
+    if brain is not None:
+        lines.append("")
+        lines.append("Brain (live ping, 1 token per engine):")
+        if brain.get("error"):
+            lines.append(f"  could not build engines: {brain['error']}")
+        elif not brain.get("engines"):
+            lines.append("  no brain configured — deterministic mode "
+                         "(run `zeroday setup` to add one)")
+        for e in brain.get("engines", []):
+            lines.append(f"  {e['provider']:<12} {e['model']:<28} {e['status']}")
     lines.append("")
     lines.append("State directories:")
     for d in report["state_dirs"]:
@@ -124,7 +183,7 @@ def format_text(report: dict) -> str:
 
 def main(argv: list[str] | None = None) -> int:
     argv = argv if argv is not None else sys.argv[1:]
-    report = run_checks()
+    report = run_checks(ping="--no-ping" not in argv)
     if "--json" in argv:
         print(json.dumps(report, indent=2))
     else:

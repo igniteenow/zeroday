@@ -281,6 +281,10 @@ def _main_impl(argv: list[str] | None = None) -> int:
         from .config import run_first_run_wizard
         run_first_run_wizard()
         return 0
+    # `zeroday chat` — pure conversation surface (no tools, no agent runtime).
+    if argv and argv[0] == "chat":
+        from .chat import main as chat_main
+        return chat_main(argv[1:])
     # `zeroday shell <target>` is an alias for `--interactive <target>`.
     if argv and argv[0] == "shell":
         argv = ["--interactive"] + argv[1:]

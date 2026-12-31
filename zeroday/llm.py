@@ -121,6 +121,20 @@ class LLM:
         # credential material — requests errors carry URL + status, not auth
         # headers; the deck additionally redacts key-shaped substrings.
         self.last_error: str | None = None
+        # Resolved-settings warnings (e.g. a corrected base URL) — surfaced by
+        # the chat header / doctor so a silent misconfiguration never recurs.
+        self.config_warnings: list[str] = []
+        # Misconfiguration guard: DeepSeek's docs show
+        # https://api.deepseek.com/anthropic as the base for the ANTHROPIC SDK
+        # (x-api-key auth). This client speaks OpenAI-style Bearer auth, and a
+        # request to the /anthropic path is rejected as "missing key". Strip
+        # the suffix so the OpenAI-compatible /chat/completions path is used.
+        if self.provider != "anthropic" and \
+                self.base_url.rstrip("/").endswith("/anthropic"):
+            self.base_url = self.base_url.rstrip("/")[: -len("/anthropic")]
+            self.config_warnings.append(
+                "base URL ended in /anthropic (Anthropic-SDK style) — using "
+                "the OpenAI-compatible base instead")
         # Local Ollama commonly has no API key; use a harmless placeholder so
         # the OpenAI-compatible local endpoint can be reached without secrets.
         if preset.get("keyless") and not self.api_key:
@@ -203,6 +217,72 @@ class LLM:
         except Exception as e:
             self.last_error = f"{type(e).__name__}: {e}"
             return None
+
+    def stream_chat(
+        self,
+        messages: list[dict],
+        *,
+        temperature: float = 0.3,
+        max_tokens: int = 1200,
+    ):
+        """Yield assistant text deltas via OpenAI-compatible SSE (stream=true).
+
+        One request, no retries — a 401 surfaces once through ``last_error``.
+        Fail-closed: any error ends the stream; the reason is in
+        ``self.last_error``. The Anthropic provider falls back to a
+        single-shot reply emitted as one delta.
+        """
+        if not self.enabled:
+            return
+        if self.provider == "anthropic":
+            out = self.chat(messages, temperature=temperature,
+                            max_tokens=max_tokens)
+            try:
+                text = out["choices"][0]["message"]["content"] if out else None
+            except (KeyError, IndexError, TypeError):
+                text = None
+            if text:
+                yield text
+            return
+        payload: dict = {
+            "model": self.model,
+            "messages": messages,
+            "temperature": temperature,
+            "max_tokens": max_tokens,
+            "stream": True,
+        }
+        headers = {
+            "Authorization": f"Bearer {self.api_key}",
+            "Content-Type": "application/json",
+        }
+        try:
+            with requests.post(
+                f"{self.base_url}/chat/completions",
+                json=payload,
+                headers=headers,
+                timeout=self.timeout,
+                stream=True,
+            ) as r:
+                r.raise_for_status()
+                for raw in r.iter_lines(decode_unicode=True):
+                    line = (raw.decode("utf-8", "replace")
+                            if isinstance(raw, bytes) else raw)
+                    if not line or not line.startswith("data:"):
+                        continue
+                    data = line[5:].strip()
+                    if data == "[DONE]":
+                        break
+                    try:
+                        chunk = json.loads(data)
+                        delta = chunk["choices"][0].get("delta", {}).get("content")
+                    except (ValueError, KeyError, IndexError, TypeError):
+                        continue
+                    if delta:
+                        yield delta
+            self.last_error = None
+        except Exception as e:
+            self.last_error = f"{type(e).__name__}: {e}"
+            return
 
     def _anthropic_messages(self, messages: list[dict]) -> tuple[str, list[dict]]:
         """Convert OpenAI-style messages to Anthropic system + content blocks."""
