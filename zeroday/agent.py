@@ -112,6 +112,7 @@ class PentestAgent:
         auth_creds: str | None = None,
         use_fleet: bool = False,
         source_dir: str | None = None,
+        on_event=None,
     ) -> None:
         self.target = target
         self.rate_limit = rate_limit
@@ -119,6 +120,9 @@ class PentestAgent:
         self.verify_tls = verify_tls
         self.use_fleet = use_fleet
         self.source_dir = source_dir
+        # Optional UI event hook: called as on_event(phase_key, label) from
+        # _phase so a TUI can render real engine progress (deck activity tree).
+        self.on_event = on_event
         self.client = HttpClient(target, rate_limit=rate_limit, timeout=timeout, verify_tls=verify_tls)
         self.raw = RawHTTP(target, timeout=timeout, verify_tls=verify_tls)
         self.max_depth = max_depth
@@ -1076,3 +1080,9 @@ class PentestAgent:
 
     def _phase(self, key: str, label: str) -> None:
         print(f"\n[=] {label}")
+        cb = getattr(self, "on_event", None)
+        if cb is not None:
+            try:
+                cb(key, label)
+            except Exception:
+                pass  # a UI callback must never break an engagement

@@ -663,6 +663,25 @@ class LLMRouter:
                 return err
         return None
 
+    def stream_chat(self, messages: list[dict], *, temperature: float = 0.3,
+                    max_tokens: int = 1200):
+        """Stream from the active healthy engine, falling back to a single
+        non-streamed reply when the engine has no streaming path."""
+        entry = self._active_entry()
+        if entry is None:
+            return
+        engine = entry["engine"]
+        stream = getattr(engine, "stream_chat", None)
+        if stream is None:
+            text = engine.complete(messages[0]["content"] if messages else "",
+                                   messages[-1]["content"] if messages else "",
+                                   temperature=temperature, max_tokens=max_tokens) \
+                if hasattr(engine, "complete") else None
+            if text:
+                yield text
+            return
+        yield from stream(messages, temperature=temperature, max_tokens=max_tokens)
+
     @staticmethod
     def parse_json(text: str | None) -> dict | None:
         return LLM.parse_json(text)

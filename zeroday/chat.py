@@ -30,7 +30,7 @@ from textual.containers import Container, VerticalScroll
 from textual.message import Message
 from textual.widgets import Static, TextArea
 
-from .tui import ACCENT, MUTED, PRIMARY, TEXT
+from .tui_theme import ACCENT, MUTED, PRIMARY, TEXT
 
 CSS = """
 Screen { background: #101014; color: #FFF8DC; }

@@ -44,7 +44,7 @@ def test_deck_boots_and_help():
         async with app.run_test() as pilot:
             await pilot.pause()
             inp = app.query_one("#composer")
-            inp.value = "/help"
+            inp.text = "/help"
             await pilot.press("enter")
             await pilot.pause()
             rendered = "\n".join(
@@ -78,7 +78,7 @@ def test_deck_schedule_command(tmp_path, monkeypatch):
         async with app.run_test() as pilot:
             await pilot.pause()
             inp = app.query_one("#composer")
-            inp.value = "/schedule http://127.0.0.1:3000 every 2h"
+            inp.text = "/schedule http://127.0.0.1:3000 every 2h"
             await pilot.press("enter")
             await pilot.pause()
             jobs = load_jobs(tmp_path / "jobs.json")
