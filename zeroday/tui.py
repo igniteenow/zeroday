@@ -38,6 +38,7 @@ from textual.binding import Binding
 from textual.containers import Container, Horizontal, VerticalScroll
 from textual.widgets import Static, Tree
 
+from .assistant import ChatController, HandlerResult
 from .chat import ChatBox, _actionable
 from .scheduler import Scheduler, add_job, load_jobs
 from .tui_theme import (ACCENT, MUTED, PRIMARY, SEV, STATUS_CRIT,
@@ -48,7 +49,7 @@ Screen { background: #101014; color: #FFF8DC; }
 #header { height: 1; background: #1a1a2e; padding: 0 1; }
 #main { height: 1fr; }
 #transcript { padding: 1 2 0 2; width: 1fr; }
-#activity { width: 42; border-left: solid #3a3a55; padding: 0 1; }
+#activity { width: 56; border-left: solid #3a3a55; padding: 0 1; }
 .turn-label { height: 1; }
 .turn { height: auto; padding: 0 0 1 0; }
 .sys-row { height: auto; }
@@ -131,6 +132,23 @@ def _extract_target(text: str) -> str | None:
     return candidate
 
 
+class _StepReporter:
+    """Handler-facing activity reporter: begin() opens a running step,
+    end() closes it with a state and a short result."""
+
+    def __init__(self, deck: "Deck", turn) -> None:
+        self._deck = deck
+        self._turn = turn
+
+    def begin(self, name: str):
+        node = self._deck._a_step(self._turn, name)
+        self._deck._a_set(node, "running")
+        return node
+
+    def end(self, node, state: str, result: str | None = None) -> None:
+        self._deck._a_set(node, state, result)
+
+
 class Deck(App):
     """The zeroday operations deck: Chat + Activity + composer."""
 
@@ -150,6 +168,8 @@ class Deck(App):
         self._scheduler = Scheduler(on_event=self._sched_event)
         self._sched_thread: threading.Thread | None = None
         self._chat_llm = None          # fast chat brain (20s); hunts build 60s
+        self._ctl = ChatController()   # the one chat entry point
+        self._pending_turn = None      # tree refs for a paused ask-file request
         self._busy = False
         self._turn_n = 0
         self._activity_open = False    # Tab override on narrow terminals
@@ -447,6 +467,8 @@ class Deck(App):
             self._say(
                 f"[{ACCENT}](^_^)? Commands[/]\n"
                 f"[{MUTED}]hunt <url>                  full engagement, now[/]\n"
+                f"[{MUTED}]check this config ...       local config rules check[/]\n"
+                f"[{MUTED}]summarize this report ...   findings recap from a report[/]\n"
                 f"[{MUTED}]/demo /demo-fail           local activity demo (no network)[/]\n"
                 f"[{MUTED}]/schedule <url> every 2h   24/7 recurring watch[/]\n"
                 f"[{MUTED}]/jobs /status /clear /quit[/]")
@@ -485,7 +507,65 @@ class Deck(App):
         if target:
             self._start_hunt(target)
             return
-        self._chat(text)
+        self._assistant(text)
+
+    # ------------------------------------------------------------ assistant
+
+    def _assistant(self, text: str) -> None:
+        """The single chat entry point: registered local handlers first,
+        ordinary conversation to the model. A pending ask-file request
+        resumes here when the user supplies the file in a later turn."""
+        routed = self._ctl.route(text)
+        if routed.kind == "chat":
+            if self._pending_turn is not None:
+                self._a_set(self._pending_turn["wait_step"], "cancelled",
+                            "user moved on")
+                self._pending_turn = None
+            self._chat(text)
+            return
+        body = self._add_turn("assistant")
+        if routed.kind == "ask_file":
+            if self._pending_turn is None:
+                turn = self._a_begin(
+                    f"{routed.handler.label} — waiting for file", anchor=body)
+                s1 = self._a_step(turn, "Message received")
+                self._a_set(s1, "completed", "shown in Chat")
+                wait = self._a_step(turn, "Waiting for file")
+                self._a_set(wait, "waiting", "asked in Chat")
+                self._pending_turn = {"turn": turn, "wait_step": wait}
+            self._update_turn(body, routed.message)
+            return
+        # routed.kind == "handler"
+        turn = None
+        if routed.resumed and self._pending_turn is not None:
+            turn = self._pending_turn["turn"]
+            self._a_set(self._pending_turn["wait_step"], "completed",
+                        "file supplied")
+            if turn is not None and isinstance(turn.data, dict):
+                turn.data["anchor"] = body
+            self._pending_turn = None
+        self._run_handler(routed, turn, body)
+
+    def _run_handler(self, routed, turn, body) -> None:
+        """Run a registered local handler, mirroring its real steps into the
+        Activity tree and its real result into Chat."""
+        handler = routed.handler
+        if turn is None:
+            turn = self._a_begin(handler.label, anchor=body)
+            s1 = self._a_step(turn, "Message received")
+            self._a_set(s1, "completed", "shown in Chat")
+        rep = _StepReporter(self, turn)
+        try:
+            result = handler.run(routed.args, rep)
+        except Exception as e:  # a checker crash surfaces; it never kills the deck
+            result = HandlerResult(
+                False, f"⚠ The check crashed: {type(e).__name__}: {e}",
+                "crashed")
+        done = self._a_step(turn, "Result ready")
+        self._a_set(done, "completed" if result.ok else "failed",
+                    result.result or None)
+        self._update_turn(body, result.chat)
+        self._ctl.note_result(handler, routed.args)
 
     # ------------------------------------------------------------ chat
 

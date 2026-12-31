@@ -1,0 +1,8 @@
+{
+  "version": 1,
+  "agent_name": "demo",
+  "provider": "deepseek",
+  "model": "sk-EXAMPLEdonotuse0000aaaa1111bbbb",
+  "base_url": "https://api.deepseek.com/anthropic",
+  "api_key": ""
+}

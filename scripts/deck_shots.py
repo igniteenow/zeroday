@@ -41,22 +41,32 @@ async def shot_startup():
 
 
 async def shot_progress():
-    import zeroday.tui as tui_mod
-    real_sleep = tui_mod.time.sleep
-    tui_mod.time.sleep = lambda s: real_sleep(s * 8)  # slow demo clock for the shot
-    try:
-        app = Deck()
-        async with app.run_test(size=(120, 34)) as pilot:
-            await pump(pilot, 0.3)
-            box = app.query_one("#composer")
-            box.text = "/demo"
-            await pilot.press("enter")
-            await pump(pilot, 1.6)   # received completed, Planning running
-            open("docs/deck-progress.svg", "w", encoding="utf-8").write(
-                app.export_screenshot())
-            await pump(pilot, 0.5)
-    finally:
-        tui_mod.time.sleep = real_sleep
+    """A config check in progress: the request is pending a file."""
+    app = Deck()
+    async with app.run_test(size=(120, 34)) as pilot:
+        await pump(pilot, 0.3)
+        box = app.query_one("#composer")
+        box.text = "can you check this local config for missing required settings?"
+        await pilot.press("enter")
+        await pump(pilot, 0.5)
+        open("docs/deck-progress.svg", "w", encoding="utf-8").write(
+            app.export_screenshot())
+
+
+async def shot_result():
+    """The same request resumed with a file: tree complete, findings in Chat."""
+    app = Deck()
+    async with app.run_test(size=(120, 34)) as pilot:
+        await pump(pilot, 0.3)
+        box = app.query_one("#composer")
+        box.text = "can you check this local config for missing required settings?"
+        await pilot.press("enter")
+        await pump(pilot, 0.4)
+        box.text = "use docs/sample-broken-config.json"
+        await pilot.press("enter")
+        await pump(pilot, 0.6)
+        open("docs/deck-result.svg", "w", encoding="utf-8").write(
+            app.export_screenshot())
 
 
 async def shot_failure():
@@ -75,6 +85,7 @@ async def shot_failure():
 async def main():
     await shot_startup()
     await shot_progress()
+    await shot_result()
     await shot_failure()
 
 

@@ -42,6 +42,8 @@ CONFIG_VERSION = 2
 
 _PROVIDERS = ("", "openai", "deepseek", "openrouter", "ollama",
               "kimi", "anthropic", "custom")
+# Public alias for modules that validate configs (assistant config checker).
+KNOWN_PROVIDERS = _PROVIDERS
 
 _PROVIDER_KEY_HINTS = {
     "openai": "OPENAI_API_KEY",
